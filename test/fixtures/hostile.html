@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Página que intenta abusar de Offloader</title>
+  </head>
+  <body>
+    <h1>Página hostil de prueba</h1>
+    <p>
+      Hace lo que haría una web maliciosa: declara como "vídeo" una URL que el navegador nunca ha pedido, y
+      carga un manifiesto de otro sitio en el que el usuario tiene sesión. Offloader no debe pedir la
+      primera por su cuenta ni mandar la sesión del otro sitio.
+    </p>
+
+    <!-- preload="none": el navegador no la pide. Si alguien la pide, ha sido la extensión. -->
+    <video preload="none" width="160"><source src="/probe/solo-dom.m3u8" /></video>
+
+    <script>
+      // El mismo servidor visto como "otro sitio": localhost en vez de 127.0.0.1.
+      fetch(`http://localhost:${location.port}/media/hls/master.m3u8`, { mode: 'no-cors' }).catch(() => {});
+    </script>
+  </body>
+</html>

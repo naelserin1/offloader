@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Offloader</title>
+    <meta name="manifest.type" content="action" />
+  </head>
+  <body data-power="on" data-tab="videos">
+    <header class="top">
+      <div class="brand">
+        <svg class="mark" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M7.300 8.200a7 7 0 1 0 9.400 0" />
+          <path d="M12 3.500v9" />
+          <path d="M8.700 9.700l3.300 3.300 3.300-3.300" />
+        </svg>
+        <span class="wordmark">Offloader</span>
+      </div>
+      <label class="switch" title="Encender o apagar Offloader (Alt+Mayús+O)">
+        <span id="power-label">Encendido</span>
+        <button id="power" type="button" role="switch" aria-checked="true" aria-label="Encender o apagar Offloader">
+          <span class="knob"></span>
+        </button>
+      </label>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button type="button" role="tab" class="tab" data-tab="videos" aria-selected="true">
+        Vídeos <span class="count" id="count-videos" hidden></span>
+      </button>
+      <button type="button" role="tab" class="tab" data-tab="downloads" aria-selected="false">
+        Descargas <span class="count" id="count-downloads" hidden></span>
+      </button>
+      <button type="button" role="tab" class="tab" data-tab="security" aria-selected="false">
+        Seguridad <span class="count warn" id="count-security" hidden>!</span>
+      </button>
+    </nav>
+
+    <section class="panel" data-panel="videos" role="tabpanel">
+      <div id="off-panel" class="off-panel" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M7.300 6.800a7.500 7.500 0 1 0 9.400 0" />
+          <path d="M12 3v9" />
+        </svg>
+        <p class="off-title">Offloader está apagado</p>
+        <p class="off-text">No observa ninguna página ni guarda nada. Lo que había visto se ha borrado.</p>
+        <button id="power-on" type="button" class="primary">Encender</button>
+      </div>
+
+      <div id="live">
+        <div id="helper" class="notice warn" hidden></div>
+        <label id="name-row" class="field" hidden>
+          <span>Guardar como</span>
+          <input id="name" type="text" spellcheck="false" autocomplete="off" />
+        </label>
+        <main id="app"></main>
+        <div class="try-page">
+          <button id="try-page" type="button" class="link" hidden>¿No aparece tu vídeo? Probar con la dirección de esta página</button>
+          <p id="try-page-error" class="note warn" hidden></p>
+          <p class="tip">Atajo: <kbd>Alt</kbd> + doble clic sobre un vídeo lo descarga sin abrir esta ventana.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" data-panel="downloads" role="tabpanel">
+      <p id="no-jobs" class="empty">Todavía no has descargado nada en esta sesión.</p>
+      <div id="jobs" hidden>
+        <ul id="job-list"></ul>
+        <button id="clear" type="button" class="link">Limpiar terminadas</button>
+      </div>
+    </section>
+
+    <section class="panel" data-panel="security" role="tabpanel">
+      <ul id="shield-list"></ul>
+      <div class="diag">
+        <button id="copy" type="button" class="ghost">Copiar diagnóstico</button>
+        <details>
+          <summary>Ver qué se copia</summary>
+          <pre id="diagnostic"></pre>
+        </details>
+      </div>
+    </section>
+
+    <footer>
+      <span id="status">Vigilando esta pestaña</span>
+      <span id="version"></span>
+    </footer>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

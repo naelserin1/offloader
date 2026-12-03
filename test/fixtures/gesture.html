@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Academia de prueba</title>
+  </head>
+  <body>
+    <h1 id="titulo">Clase con gesto</h1>
+    <p>Para probar Alt + doble clic: un vídeo en la página y otro dentro de un iframe.</p>
+
+    <video id="directo" src="media/clip.mp4" muted width="320" height="180"></video>
+    <iframe id="reproductor" src="gesture-frame.html" width="340" height="200"></iframe>
+
+    <script>
+      // Dobles clics que llegan a la página, como los vería un reproductor.
+      window.dobles = [];
+      document.addEventListener('dblclick', (event) => {
+        window.dobles.push({ alt: event.altKey, anulado: event.defaultPrevented, sobre: event.target.id || event.target.localName });
+      });
+
+      // Lo que intentaría una página maliciosa: fabricar ella el gesto.
+      window.gestoFalso = () => {
+        const video = document.getElementById('directo');
+        const rect = video.getBoundingClientRect();
+        video.dispatchEvent(
+          new MouseEvent('dblclick', {
+            altKey: true,
+            bubbles: true,
+            cancelable: true,
+            clientX: rect.left + 10,
+            clientY: rect.top + 10,
+          }),
+        );
+      };
+    </script>
+  </body>
+</html>

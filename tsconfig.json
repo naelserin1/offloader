@@ -1,0 +1,10 @@
+{
+  "extends": "./.wxt/tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true
+  },
+  // test/fixtures queda fuera: los segmentos HLS de prueba son archivos .ts de
+  // vídeo (MPEG-TS), no TypeScript.
+  "exclude": ["node_modules", ".output", ".dev-profile", ".dev-profile-firefox", "test/fixtures"]
+}

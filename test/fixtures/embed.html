@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Clase con reproductor de terceros — Offloader</title>
+  </head>
+  <body>
+    <h1>Clase con reproductor de terceros</h1>
+    <!--
+      Pensada para la prueba de integración, que arranca Chromium resolviendo
+      player.vimeo.com a 127.0.0.1: el iframe existe en el DOM pero no sale
+      ninguna petición a Internet. Abierta a mano en un navegador normal sí
+      cargaría el reproductor real.
+    -->
+    <iframe src="https://player.vimeo.com/video/123456789" width="340" height="190"></iframe>
+  </body>
+</html>

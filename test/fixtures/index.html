@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Clase de prueba — Offloader</title>
+  </head>
+  <body>
+    <h1>Clase de prueba</h1>
+    <p>Un MP4 directo, un HLS pedido por script y un DASH dentro de un iframe.</p>
+
+    <video id="direct" src="media/clip.mp4" controls muted width="320"></video>
+    <iframe id="player" src="frame.html" width="340" height="120"></iframe>
+
+    <script>
+      // Lo que haría un reproductor HLS: pedir la lista maestra, luego cada
+      // lista hija y algún segmento.
+      (async () => {
+        const master = await (await fetch('media/hls/master.m3u8')).text();
+        for (const line of master.split('\n')) {
+          if (line.trim() && !line.startsWith('#')) await fetch(`media/hls/${line.trim()}`);
+        }
+        await fetch('media/hls/v0_000.ts');
+      })();
+    </script>
+  </body>
+</html>

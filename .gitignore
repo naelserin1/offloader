@@ -1,0 +1,25 @@
+node_modules
+.output
+.wxt
+.dev-profile
+.dev-profile-firefox
+stats.html
+stats-*.json
+*.log
+
+# Clave privada de la extensión (el ID fijo sale de la clave pública en wxt.config.ts)
+*.pem
+
+# Caché de Python (pruebas del ayudante)
+__pycache__/
+*.pyc
+
+# Vídeos de prueba generados por scripts/make-fixtures.sh
+test/fixtures/media
+
+# Editor
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.sw?

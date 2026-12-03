@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Marca de Offloader: el símbolo de encendido, con su trazo convertido en flecha de descarga. -->
+  <rect width="128" height="128" rx="28" fill="#0f766e"/>
+  <g fill="none" stroke="#ffffff" stroke-linecap="round" stroke-linejoin="round" stroke-width="12">
+    <!-- Anillo abierto por arriba -->
+    <path d="M40.5 45.5a36 36 0 1 0 47 0"/>
+    <!-- Flecha que entra por la abertura -->
+    <path d="M64 22v48"/>
+    <path d="M47 55l17 17 17-17"/>
+  </g>
+</svg>

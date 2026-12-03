@@ -1,0 +1,76 @@
+import type { Candidate, Variant } from './types';
+import { providerById } from './detect/embeds';
+import { pageProviderById } from './detect/pages';
+
+export function formatSize(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2).replace('.', ',')} GB`;
+}
+
+export function formatSpeed(bytesPerSecond: number): string {
+  return `${formatSize(bytesPerSecond)}/s`;
+}
+
+/** Tiempo restante en palabras: "quedan 40 s", "quedan 3 min", "queda 1 h 5 min". */
+export function formatEta(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  if (total < 60) return `quedan ${total} s`;
+  const minutes = Math.round(total / 60);
+  if (minutes < 60) return `quedan ${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return `${hours === 1 ? 'queda' : 'quedan'} ${hours} h${rest > 0 ? ` ${rest} min` : ''}`;
+}
+
+/** Alturas distintas de un manifiesto, de mayor a menor. Para el selector de calidad. */
+export function qualityOptions(variants: readonly Variant[]): number[] {
+  return [...new Set(variants.map((v) => v.height).filter((h): h is number => !!h))].sort((a, b) => b - a);
+}
+
+/** "1080p · 720p", o el bitrate si el manifiesto no da resoluciones. */
+export function qualityLabel(variants: readonly Variant[], separator = ' · '): string {
+  const heights = [...new Set(variants.map((v) => v.height).filter((h): h is number => !!h))];
+  if (heights.length > 0) return heights.map((h) => `${h}p`).join(separator);
+  const rates = [...new Set(variants.map((v) => v.bandwidth).filter((b): b is number => !!b))];
+  return rates.map((b) => `${Math.round(b / 1000)} kbps`).join(separator);
+}
+
+export function kindLabel(candidate: Candidate): string {
+  switch (candidate.kind) {
+    case 'hls':
+      return 'HLS';
+    case 'dash':
+      return 'DASH';
+    case 'direct':
+      return 'Archivo';
+    case 'embed':
+      return providerById(candidate.provider)?.label ?? 'Incrustado';
+    case 'page':
+      return pageProviderById(candidate.provider)?.label ?? 'Página';
+  }
+}
+
+/** Nombre corto para la lista: el último tramo de la ruta, o el host si no dice nada. */
+export function shortName(url: string): string {
+  try {
+    const u = new URL(url);
+    const last = u.pathname.split('/').filter(Boolean).pop();
+    if (!last) return u.host;
+    try {
+      return decodeURIComponent(last);
+    } catch {
+      return last;
+    }
+  } catch {
+    return url;
+  }
+}
+
+export function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return '';
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "name": "offloader",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Descarga el vídeo que estás viendo para tenerlo offline.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "predev": "mkdir -p .dev-profile-firefox",
+    "dev": "wxt -b firefox",
+    "dev:chromium": "wxt",
+    "build": "wxt build -b firefox && wxt build",
+    "build:firefox": "wxt build -b firefox",
+    "build:chromium": "wxt build",
+    "zip": "wxt zip -b firefox",
+    "compile": "tsc --noEmit",
+    "test": "vitest run",
+    "test:host": "python -m unittest host/test_host.py",
+    "test:integration": "npm run build && node test/integration/detect.mjs && node test/integration/download.mjs",
+    "postinstall": "wxt prepare"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "vite": "^8.1.5",
+    "vitest": "^5.1.2",
+    "web-ext": "^10.5.0",
+    "wxt": "^0.21.5"
+  }
+}

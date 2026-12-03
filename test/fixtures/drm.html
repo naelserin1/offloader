@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Clase protegida de prueba — Offloader</title>
+  </head>
+  <body>
+    <h1>Clase protegida de prueba</h1>
+    <p>Simula las dos señales de DRM: un manifiesto con clave FairPlay y un vídeo que anuncia cifrado Widevine.</p>
+    <video id="v" muted width="320"></video>
+    <script>
+      fetch('static/drm.m3u8');
+
+      // Caja PSSH mínima con el SystemID de Widevine, como la que trae un vídeo protegido.
+      const systemId = 'edef8ba979d64acea3c827dcd51d21ed';
+      const box = new Uint8Array(32);
+      new DataView(box.buffer).setUint32(0, 32);
+      box.set([0x70, 0x73, 0x73, 0x68], 4);
+      for (let i = 0; i < 16; i++) box[12 + i] = parseInt(systemId.slice(i * 2, i * 2 + 2), 16);
+
+      setTimeout(() => {
+        document
+          .getElementById('v')
+          .dispatchEvent(new MediaEncryptedEvent('encrypted', { initDataType: 'cenc', initData: box.buffer }));
+      }, 300);
+    </script>
+  </body>
+</html>

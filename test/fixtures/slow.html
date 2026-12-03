@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Vídeo lento — Offloader</title>
+  </head>
+  <body>
+    <h1>Vídeo lento</h1>
+    <p>Un MP4 que el servidor entrega despacio, para poder cancelar la descarga a medias.</p>
+    <script>
+      // Basta con que llegue la respuesta para que Offloader lo vea; el cuerpo no hace falta.
+      fetch('/slow/media/clip.mp4').then((response) => response.body.cancel());
+    </script>
+  </body>
+</html>

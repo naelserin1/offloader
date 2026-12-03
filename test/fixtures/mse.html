@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Vídeo sin origen visible — Offloader</title>
+  </head>
+  <body>
+    <h1>Vídeo sin origen visible</h1>
+    <p>
+      Un reproductor que alimenta el vídeo por MSE (src <code>blob:</code>) y no hace ninguna petición
+      reconocible. Es lo que ve Offloader cuando la pestaña ya estaba abierta antes de cargarlo.
+    </p>
+    <video id="v" muted width="320"></video>
+    <script>
+      document.getElementById('v').src = URL.createObjectURL(new MediaSource());
+    </script>
+  </body>
+</html>

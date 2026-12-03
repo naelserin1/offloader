@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Academia de prueba</title>
+  </head>
+  <body>
+    <h1>Clase privada de prueba</h1>
+    <p>
+      Como una plataforma de cursos: el manifiesto no tiene extensión, el vídeo va cifrado con AES-128 y
+      tanto el manifiesto como la clave exigen la cookie de sesión.
+    </p>
+    <script>
+      // "Iniciar sesión": el servidor de pruebas solo pide esta cookie.
+      document.cookie = 'offloader_session=valid; path=/';
+
+      // Lo que haría el reproductor: manifiesto, lista de segmentos, clave y un segmento.
+      (async () => {
+        const master = await (await fetch('/private/api/lesson/1/manifest')).text();
+        for (const line of master.split('\n')) {
+          if (line.trim() && !line.startsWith('#')) await fetch(line.trim());
+        }
+        await fetch('/private/media/hls-aes/key.bin');
+        await fetch('/private/media/hls-aes/seg_000.ts');
+      })();
+    </script>
+  </body>
+</html>

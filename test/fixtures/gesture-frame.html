@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Reproductor incrustado de prueba</title>
+  </head>
+  <body style="margin: 0">
+    <!-- Un vídeo sin src propio, como los que alimenta un reproductor por MSE. -->
+    <video id="interno" muted width="320" height="160"></video>
+    <script>
+      (async () => {
+        await fetch('media/dash/manifest.mpd');
+        await fetch('media/dash/init-stream0.m4s');
+      })();
+    </script>
+  </body>
+</html>

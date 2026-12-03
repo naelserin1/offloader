@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Dos vídeos posibles — Offloader</title>
+  </head>
+  <body>
+    <h1>Dos vídeos posibles</h1>
+    <p>
+      Un reproductor que no dice de dónde tira (como los que van por MSE) y dos streams cargados en la
+      misma página. Con Alt + doble clic no hay forma de saber cuál es: Offloader debe pedir que se elija.
+    </p>
+    <video id="v" muted width="320" height="180"></video>
+    <script>
+      (async () => {
+        await fetch('media/hls/master.m3u8');
+        await fetch('media/dash/manifest.mpd');
+      })();
+    </script>
+  </body>
+</html>

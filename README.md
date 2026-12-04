@@ -79,7 +79,7 @@ Después descarga `offloader-helper-<versión>.zip` de la [última versión](htt
 - **Linux y macOS**: abre una terminal en la carpeta descomprimida y ejecuta `host/install.sh`
 - **Windows**: doble clic en `host\install.bat`
 
-Por último, **reinicia el navegador**.
+Por último, vuelve a abrir Offloader en el navegador. Si sigue diciendo que falta el ayudante, reinicia el navegador.
 
 El instalador no pide permisos de administrador. Copia el ayudante a tu carpeta de usuario, lo registra en los navegadores que encuentra, te dice qué ha encontrado (`yt-dlp`, `ffmpeg`, descifrado, aislamiento) y qué falta. Después puedes borrar la carpeta descargada. Algunas opciones:
 
@@ -111,7 +111,7 @@ La carpeta la decide el ayudante, no la extensión: para cambiarla, edita `outDi
 
 ## Si algo no va
 
-- **"Falta el ayudante local"**: no está instalado para ese navegador, o no has reiniciado el navegador después de instalarlo. `host/install.sh --list` enseña dónde lo ha registrado.
+- **"Falta el ayudante local"**: no está instalado para ese navegador. `host/install.sh --list` enseña cuáles ve en tu equipo y `--all` lo registra para todos. Si acabas de instalarlo, reinicia el navegador.
 - **No detecta nada**: Offloader solo ve lo que el reproductor pide con la extensión ya cargada. Recarga la página.
 - **Vídeo cifrado (AES-128) que no se descarga**: a `yt-dlp` le falta el módulo `pycryptodomex`. El popup dice cómo instalarlo en tu sistema.
 - **YouTube ofrece pocas calidades**: `yt-dlp` necesita un motor de JavaScript como `deno`. El popup lo avisa.

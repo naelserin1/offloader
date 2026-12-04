@@ -2,7 +2,7 @@
 """Ayudante local de Offloader (native messaging host).
 
 La extensión le manda por stdin qué descargar y él lanza yt-dlp. Solo usa la
-librería estándar.
+librería estándar y funciona en Linux, macOS y Windows (Python 3.9 o posterior).
 
 Reglas que este archivo no debe romper (ver CLAUDE.md):
   - Nunca se lanza una shell: los procesos van con lista de argumentos y `--`
@@ -11,6 +11,10 @@ Reglas que este archivo no debe romper (ver CLAUDE.md):
   - Las cookies se escriben en un archivo temporal 0600 y se borran al acabar.
     No se registran en ningún sitio.
   - La carpeta de destino la decide la configuración local, nunca la extensión.
+
+A mano:
+  offloader_host.py --check     dice qué ha encontrado en este equipo
+  offloader_host.py --version
 """
 
 from __future__ import annotations
@@ -29,12 +33,23 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HOST_NAME = "com.offloader.host"
 ALLOWED_CALLERS = (
-    "offloader@offloader.local",  # Firefox
-    "chrome-extension://okcdcncjnldkeeendajakbbhladbbghg/",  # Chromium
+    "offloader@offloader.local",  # Firefox y derivados
+    "chrome-extension://okcdcncjnldkeeendajakbbhladbbghg/",  # Chromium y derivados
 )
+# Lo que este ayudante sabe hacer además de bajar vídeo. La extensión lo mira
+# antes de pedirlo: uno antiguo no lo anuncia y ella no se lo pide.
+FEATURES = ("audio", "container", "subtitles")
+
+IS_WINDOWS = os.name == "nt"
+IS_MAC = sys.platform == "darwin"
+
+
+def platform_name() -> str:
+    return "win" if IS_WINDOWS else "mac" if IS_MAC else "linux"
+
 
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 MAX_URL_LENGTH = 8192
@@ -42,29 +57,43 @@ MAX_HEADER_LENGTH = 4096
 MAX_COOKIES = 300
 MAX_NAME_BYTES = 180
 MAX_ACTIVE_DOWNLOADS = 3
+MAX_SUB_LANGS = 6
 PROGRESS_INTERVAL = 0.3
 HEARTBEAT_INTERVAL = 2.0
+PROBE_TIMEOUT = 30
 
 ALLOWED_HEADERS = {"referer": "Referer", "origin": "Origin"}
 MIN_HEIGHT, MAX_HEIGHT = 100, 4320
+AUDIO_FORMATS = ("mp3", "m4a", "opus")
+CONTAINERS = ("mp4", "mkv")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+SUB_LANG_RE = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
+# Nombres que Windows reserva para dispositivos: un archivo no puede llamarse así.
+WINDOWS_RESERVED = frozenset(
+    ["CON", "PRN", "AUX", "NUL", *(f"COM{n}" for n in range(1, 10)), *(f"LPT{n}" for n in range(1, 10))]
+)
 
 PROGRESS_PREFIX = "OFFLOADER_PROGRESS "
 POST_PREFIX = "OFFLOADER_POST "
 FILE_PREFIX = "OFFLOADER_FILE "
+PLAN_PREFIX = "OFFLOADER_PLAN "
 PROGRESS_TEMPLATE = (
     "download:" + PROGRESS_PREFIX + "%(progress.status)s|%(progress.downloaded_bytes)s|"
     "%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|"
-    "%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s"
+    "%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(info.format_id)s"
 )
 POST_TEMPLATE = "postprocess:" + POST_PREFIX + "%(progress.status)s|%(progress.postprocessor)s"
-
-
-CRYPTO_HINT = (
-    "Este vídeo va cifrado (AES-128) y para descargarlo hace falta el módulo pycryptodomex. "
-    "Instálalo con: sudo pacman -S python-pycryptodomex"
+# Antes de descargar: de cuántas partes consta (vídeo y audio suelen ir aparte) y cuánto pesan.
+PLAN_TEMPLATE = (
+    "before_dl:" + PLAN_PREFIX + "%(format_id)s|%(requested_formats.:.filesize)j|"
+    "%(requested_formats.:.filesize_approx)j"
 )
+
+# Solo audio: la pista de audio si va aparte; si va junto al vídeo, la variante
+# pequeña, que pesa mucho menos y suele llevar el mismo audio.
+AUDIO_SELECTOR = "ba/b[height<=?480]/b"
+
 # Lo que avisa yt-dlp cuando, por no tener con qué descifrar, le pasa el trabajo a ffmpeg.
 DELEGATION_MARK = "pycryptodomex is not available"
 
@@ -73,15 +102,29 @@ class Invalid(ValueError):
     """Un mensaje de la extensión que no pasa la validación."""
 
 
+def crypto_hint() -> str:
+    """Qué instalar para descifrar AES-128, según el sistema."""
+    base = "Este vídeo va cifrado (AES-128) y a yt-dlp le falta el módulo pycryptodomex para descifrarlo. "
+    if IS_WINDOWS:
+        return base + "El yt-dlp.exe oficial ya lo trae: winget install yt-dlp.yt-dlp"
+    if IS_MAC:
+        return base + "El yt-dlp de Homebrew ya lo trae: brew install yt-dlp"
+    return base + (
+        "Instálalo con: sudo pacman -S python-pycryptodomex (Arch), "
+        "sudo apt install python3-pycryptodome (Debian, Ubuntu) "
+        "o sudo dnf install python3-pycryptodomex (Fedora)"
+    )
+
+
 def crypto_available() -> bool:
-    """¿Puede yt-dlp descifrar HLS con AES-128 por sí mismo? Usa el mismo Python que este script."""
+    """¿Tiene pycryptodomex el Python de este script? Solo vale si yt-dlp usa el mismo."""
     return any(importlib.util.find_spec(name) is not None for name in ("Cryptodome", "Crypto"))
 
 
 def explain_failure(last_error: str | None, code: int, needs_crypto: bool) -> str:
     """Mensaje para el usuario cuando yt-dlp termina mal."""
     if needs_crypto:
-        return CRYPTO_HINT
+        return crypto_hint()
     return (last_error or f"yt-dlp terminó con código {code}")[:600]
 
 
@@ -89,27 +132,88 @@ def explain_failure(last_error: str | None, code: int, needs_crypto: bool) -> st
 
 
 def config_path() -> Path:
+    if IS_WINDOWS:
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "Offloader" / "config.json"
+    if IS_MAC:
+        return Path.home() / "Library" / "Application Support" / "Offloader" / "config.json"
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     return Path(base) / "offloader" / "config.json"
 
 
+def _windows_videos() -> Path | None:
+    """La carpeta Vídeos del usuario en Windows, que puede no estar en su sitio habitual."""
+    try:
+        import winreg  # solo existe en Windows
+
+        key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
+            value, _kind = winreg.QueryValueEx(handle, "My Video")
+        found = os.path.expandvars(value) if isinstance(value, str) else ""
+        return Path(found) if found and os.path.isabs(found) else None
+    except (ImportError, OSError):
+        return None
+
+
+def _xdg_videos() -> Path | None:
+    opener = shutil.which("xdg-user-dir")
+    if not opener:
+        return None
+    try:
+        found = subprocess.run(
+            [opener, "VIDEOS"], capture_output=True, text=True, timeout=5, check=False
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # Sin carpeta de vídeos configurada devuelve el propio HOME.
+    return Path(found) if found and Path(found) != Path.home() else None
+
+
 def default_out_dir() -> Path:
-    videos = None
-    if shutil.which("xdg-user-dir"):
-        try:
-            found = subprocess.run(
-                ["xdg-user-dir", "VIDEOS"], capture_output=True, text=True, timeout=5, check=False
-            ).stdout.strip()
-            # Sin carpeta de vídeos configurada devuelve el propio HOME.
-            if found and Path(found) != Path.home():
-                videos = Path(found)
-        except (OSError, subprocess.SubprocessError):
-            videos = None
-    return (videos or Path.home() / "Videos") / "Offloader"
+    if IS_WINDOWS:
+        videos = _windows_videos() or Path.home() / "Videos"
+    elif IS_MAC:
+        videos = Path.home() / "Movies"
+    else:
+        videos = _xdg_videos() or Path.home() / "Videos"
+    return videos / "Offloader"
+
+
+def extra_bin_dirs() -> list[str]:
+    """Carpetas donde suelen estar yt-dlp y ffmpeg y que el navegador no trae en su PATH.
+
+    En macOS una aplicación gráfica arranca con un PATH mínimo, sin Homebrew. En
+    Windows, lo recién instalado con winget no aparece hasta reiniciar el navegador.
+    """
+    home = Path.home()
+    if IS_WINDOWS:
+        local = os.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local")
+        return [str(Path(local) / "Microsoft" / "WinGet" / "Links"), str(home / "scoop" / "shims")]
+    if IS_MAC:
+        return ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", str(home / ".local" / "bin")]
+    return []
+
+
+def search_path() -> str:
+    current = [entry for entry in os.environ.get("PATH", os.defpath).split(os.pathsep) if entry]
+    return os.pathsep.join(current + [entry for entry in extra_bin_dirs() if entry not in current])
+
+
+def which(name: str) -> str | None:
+    return shutil.which(name, path=search_path())
+
+
+def child_env() -> dict[str, str]:
+    """Entorno de yt-dlp: el mismo PATH con el que se le buscó, y salida en UTF-8."""
+    env = dict(os.environ)
+    env["PATH"] = search_path()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    return env
 
 
 def load_config() -> dict:
-    """Configuración local. La escribe install.sh; lo que falte se deduce."""
+    """Configuración local. La escribe el instalador; lo que falte se deduce."""
     data: dict = {}
     try:
         loaded = json.loads(config_path().read_text(encoding="utf-8"))
@@ -120,16 +224,16 @@ def load_config() -> dict:
 
     def tool(key: str, name: str) -> str | None:
         value = data.get(key)
-        if isinstance(value, str) and os.path.isabs(value) and os.access(value, os.X_OK):
+        if isinstance(value, str) and os.path.isabs(value) and os.path.isfile(value) and os.access(value, os.X_OK):
             return value
-        return shutil.which(name)
+        return which(name)
 
     out_dir = data.get("outDir")
     return {
         "outDir": Path(out_dir).expanduser() if isinstance(out_dir, str) and out_dir else default_out_dir(),
         "ytDlp": tool("ytDlp", "yt-dlp"),
         "ffmpeg": tool("ffmpeg", "ffmpeg"),
-        "bwrap": tool("bwrap", "bwrap"),
+        "bwrap": None if IS_WINDOWS or IS_MAC else tool("bwrap", "bwrap"),
         # El aislamiento se usa siempre que se pueda; "sandbox": false en la configuración lo apaga.
         "sandbox": data.get("sandbox") is not False,
     }
@@ -155,7 +259,7 @@ def clean_header_value(value: object) -> str | None:
 
 
 def sanitize_name(value: object) -> str:
-    """Nombre de archivo seguro, sin extensión ni separadores de ruta."""
+    """Nombre de archivo seguro en cualquier sistema, sin extensión ni separadores de ruta."""
     text = value if isinstance(value, str) else ""
     text = CONTROL_RE.sub(" ", text)
     text = re.sub(r'[/\\:*?"<>|]', " ", text)
@@ -165,7 +269,12 @@ def sanitize_name(value: object) -> str:
     text = re.sub(r"\s+", " ", text).strip(" .").lstrip("-").strip(" .")
     while len(text.encode("utf-8")) > MAX_NAME_BYTES:
         text = text[:-1]
-    return text.strip(" .") or "video"
+    text = text.strip(" .") or "video"
+    # "CON", "NUL.algo"… no se pueden crear en Windows. Se evitan en todas partes:
+    # un vídeo guardado en Linux puede acabar en una carpeta compartida.
+    if text.split(".")[0].strip().upper() in WINDOWS_RESERVED:
+        text = "_" + text
+    return text
 
 
 def unique_stem(out_dir: Path, stem: str, in_use: frozenset[str] | set[str] = frozenset()) -> str:
@@ -202,6 +311,33 @@ def release_stem(out_dir: Path, stem: str) -> None:
 
 def glob_escape(text: str) -> str:
     return re.sub(r"([*?\[\]])", r"[\1]", text)
+
+
+PARTIAL_RE = re.compile(r"\.(part|ytdl)$|\.part-Frag\d+$")
+
+
+def cleanup_leftovers(out_dir: Path, stem: str, everything: bool) -> int:
+    """Borra lo que una descarga dejó a medias.
+
+    El nombre se apartó para esta descarga y no existía antes, así que todo lo que
+    empiece por él es suyo. Cancelada, se borra todo; si falló, solo los trozos
+    (`.part`, `.ytdl`): un archivo entero puede seguir sirviendo.
+    """
+    removed = 0
+    try:
+        leftovers = list(out_dir.glob(glob_escape(stem) + ".*"))
+    except OSError:
+        return 0
+    for leftover in leftovers:
+        if not everything and not PARTIAL_RE.search(leftover.name):
+            continue
+        try:
+            if leftover.is_file():
+                leftover.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def netscape_cookies(cookies: object) -> str:
@@ -249,6 +385,32 @@ def format_selector(max_height: object) -> str:
     return "bv*+ba/b"
 
 
+def job_mode(job: dict) -> str:
+    return "audio" if job.get("mode") == "audio" else "video"
+
+
+def audio_format(job: dict) -> str:
+    value = job.get("audioFormat")
+    return value if isinstance(value, str) and value in AUDIO_FORMATS else AUDIO_FORMATS[0]
+
+
+def container(job: dict) -> str:
+    value = job.get("container")
+    return value if isinstance(value, str) and value in CONTAINERS else CONTAINERS[0]
+
+
+def subtitle_langs(value: object) -> list[str]:
+    """Códigos de idioma válidos ("es", "pt-BR"), sin repetir. Lo demás se descarta."""
+    langs: list[str] = []
+    if not isinstance(value, list):
+        return langs
+    for item in value:
+        # "all" es para yt-dlp una palabra clave (todos los idiomas), no un código.
+        if isinstance(item, str) and SUB_LANG_RE.match(item) and item.lower() not in (*langs, "all"):
+            langs.append(item.lower())
+    return langs[:MAX_SUB_LANGS]
+
+
 def build_command(config: dict, job: dict, cookie_file: str | None, stem: str) -> list[str]:
     """Línea de yt-dlp para un trabajo ya validado. Siempre lista, nunca cadena."""
     command = [
@@ -256,17 +418,41 @@ def build_command(config: dict, job: dict, cookie_file: str | None, stem: str) -
         "--ignore-config",
         "--no-playlist",
         "--newline",
+        # La salida se lee por una tubería: sin esto, en Windows saldría en la
+        # codificación antigua del sistema y un nombre con tildes llegaría roto.
+        "--encoding",
+        "utf-8",
         "--progress",
         "--progress-template",
         PROGRESS_TEMPLATE,
         "--progress-template",
         POST_TEMPLATE,
         "--print",
+        PLAN_TEMPLATE,
+        "--print",
         "after_move:" + FILE_PREFIX + "%(filepath)s",
-        "-f",
-        format_selector(job.get("maxHeight")),
-        "--merge-output-format",
-        "mp4",
+    ]
+    if job_mode(job) == "audio":
+        # Con el códec de origen igual al pedido (AAC → m4a), yt-dlp copia sin recodificar.
+        command += ["-f", AUDIO_SELECTOR, "--extract-audio", "--audio-format", audio_format(job), "--audio-quality", "2"]
+    else:
+        box = container(job)
+        command += ["-f", format_selector(job.get("maxHeight")), "--merge-output-format", box]
+        if box == "mkv":
+            # MKV admite cualquier códec, así que se puede pedir siempre; con MP4
+            # solo se une, porque reempaquetar un códec que no cabe haría fallar la descarga.
+            command += ["--remux-video", "mkv"]
+        langs = subtitle_langs(job.get("subtitles"))
+        if langs:
+            command += [
+                "--write-subs",
+                "--sub-langs",
+                ",".join(f"{lang}.*" for lang in langs),
+                "--embed-subs",
+                # Un subtítulo que no baja no debe tumbar el vídeo.
+                "--ignore-errors",
+            ]
+    command += [
         "--concurrent-fragments",
         "4",
         "--paths",
@@ -294,7 +480,7 @@ def build_command(config: dict, job: dict, cookie_file: str | None, stem: str) -
 def parse_progress(line: str) -> dict | None:
     """Una línea OFFLOADER_PROGRESS → campos numéricos, o None si no cuadra."""
     parts = line[len(PROGRESS_PREFIX) :].strip().split("|")
-    if len(parts) != 8:
+    if len(parts) not in (8, 9):
         return None
 
     def number(text: str) -> float | None:
@@ -303,7 +489,8 @@ def parse_progress(line: str) -> dict | None:
         except ValueError:
             return None
 
-    _status, downloaded, total, estimate, speed, eta, frag_index, frag_count = parts
+    _status, downloaded, total, estimate, speed, eta, frag_index, frag_count = parts[:8]
+    format_id = parts[8] if len(parts) == 9 and parts[8] not in ("", "NA") else None
     done, size = number(downloaded), number(total) or number(estimate)
     index, count = number(frag_index), number(frag_count)
     percent = None
@@ -318,7 +505,53 @@ def parse_progress(line: str) -> dict | None:
         "totalBytes": None if not size else int(size),
         "speed": number(speed),
         "eta": number(eta),
+        # Qué parte se está bajando. No se le manda a la extensión: es para `Plan`.
+        "formatId": format_id,
     }
+
+
+class Plan:
+    """Reparte el porcentaje entre las partes de una descarga.
+
+    Muchos sitios sirven vídeo y audio por separado: yt-dlp baja uno, luego el
+    otro, y cada uno va de 0 a 100. Aquí se convierte en un solo recorrido, y si
+    se sabe cuánto pesa cada parte se reparte en proporción.
+    """
+
+    def __init__(self) -> None:
+        self.weights: list[float] = [1.0]
+        self.index = 0
+        self.current: str | None = None
+        self.best = 0.0
+
+    def load(self, line: str) -> None:
+        """Una línea OFFLOADER_PLAN: `id+id|[tamaños]|[tamaños aproximados]`."""
+        fields = line[len(PLAN_PREFIX) :].strip().split("|")
+        count = fields[0].count("+") + 1 if fields[0] not in ("", "NA") else 1
+        weights = None
+        for raw in fields[1:3]:
+            try:
+                sizes = json.loads(raw)
+            except ValueError:
+                continue
+            usable = isinstance(sizes, list) and len(sizes) == count
+            if usable and all(isinstance(s, (int, float)) and not isinstance(s, bool) and s > 0 for s in sizes):
+                weights = [float(s) for s in sizes]
+                break
+        self.weights = weights or [1.0] * count
+
+    def overall(self, format_id: str | None, percent: float | None) -> float | None:
+        if percent is None:
+            return None
+        if format_id is not None and format_id != self.current:
+            if self.current is not None:
+                self.index = min(self.index + 1, len(self.weights) - 1)
+            self.current = format_id
+        before = sum(self.weights[: self.index])
+        value = 100.0 * (before + self.weights[self.index] * percent / 100.0) / sum(self.weights)
+        # Nunca hacia atrás: una barra que retrocede parece un fallo.
+        self.best = max(self.best, min(100.0, value))
+        return round(self.best, 1)
 
 
 # --- Mensajería nativa ------------------------------------------------------
@@ -353,8 +586,22 @@ def send(message: dict) -> None:
         try:
             sys.stdout.buffer.write(encode_message(message))
             sys.stdout.buffer.flush()
-        except (BrokenPipeError, ValueError):
+        except (BrokenPipeError, ValueError, OSError):
             pass  # El navegador ya cerró el puerto.
+
+
+def binary_stdio() -> None:
+    """En Windows la entrada y la salida tienen que ir en binario: un salto de línea
+    traducido rompería el prefijo de longitud de los mensajes."""
+    if not IS_WINDOWS:
+        return
+    import msvcrt  # solo existe en Windows
+
+    for stream in (sys.stdin, sys.stdout):
+        try:
+            msvcrt.setmode(stream.fileno(), os.O_BINARY)
+        except (OSError, ValueError):
+            pass
 
 
 # --- Motor de JavaScript ------------------------------------------------------
@@ -370,7 +617,7 @@ def find_js_runtime(sandboxed: bool) -> tuple[str, str] | None:
     """
     home = str(Path.home()) + os.sep
     for name in JS_RUNTIMES:
-        found = shutil.which(name)
+        found = which(name)
         if not found:
             continue
         real = os.path.realpath(found)
@@ -395,11 +642,12 @@ JOB_DIR_RE = re.compile(r"^job-(\d+)-")
 def private_root() -> Path:
     """Carpeta privada (0700) donde viven las cookies mientras dura una descarga.
 
-    Se prefiere la carpeta de ejecución del usuario: es memoria (tmpfs), así que
-    las cookies no llegan al disco, y solo él puede entrar.
+    En Linux se prefiere la carpeta de ejecución del usuario: es memoria (tmpfs),
+    así que las cookies no llegan al disco, y solo él puede entrar. En macOS y
+    Windows no existe: se usa la carpeta temporal del usuario, que también es solo suya.
     """
     override = os.environ.get("OFFLOADER_TMP")
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    runtime = None if IS_WINDOWS or IS_MAC else os.environ.get("XDG_RUNTIME_DIR")
     if override:
         base = override
     elif runtime and os.path.isdir(runtime) and os.access(runtime, os.W_OK):
@@ -413,9 +661,9 @@ def private_root() -> Path:
 
 
 def cookies_in_memory() -> bool:
-    """¿La carpeta privada está en el tmpfs del usuario?"""
+    """¿La carpeta privada está en el tmpfs del usuario? Solo puede pasar en Linux."""
     runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if not runtime or os.environ.get("OFFLOADER_TMP"):
+    if IS_WINDOWS or IS_MAC or not runtime or os.environ.get("OFFLOADER_TMP"):
         return False
     try:
         return Path(runtime).resolve() in private_root().resolve().parents
@@ -423,7 +671,31 @@ def cookies_in_memory() -> bool:
         return False
 
 
+def _windows_process_alive(pid: int) -> bool:
+    # En Windows `os.kill(pid, 0)` no pregunta nada: manda una señal de consola.
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = kernel32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 5  # acceso denegado: existe, pero no es nuestro
+    try:
+        code = ctypes.c_ulong()
+        return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def process_alive(pid: int) -> bool:
+    if IS_WINDOWS:
+        try:
+            return _windows_process_alive(pid)
+        except (OSError, AttributeError):
+            return True  # ante la duda no se borra nada
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -448,12 +720,58 @@ def purge_stale(root: Path) -> int:
     return removed
 
 
-def sandbox_command(bwrap: str, out_dir: Path, private_dir: str | None) -> list[str]:
-    """Prefijo de bubblewrap para aislar a yt-dlp y ffmpeg.
+def under_home(path: str) -> bool:
+    """¿Está dentro de la carpeta personal (y no es ella misma)?"""
+    home = str(Path.home())
+    roots = {home.rstrip(os.sep) + os.sep, os.path.realpath(home).rstrip(os.sep) + os.sep}
+    return any(path.startswith(root) for root in roots)
+
+
+def home_visible(tools: list) -> list[str]:
+    """Lo que el aislamiento deja ver de la carpeta personal, en solo lectura.
+
+    yt-dlp o ffmpeg pueden estar instalados ahí (con pipx, o un ejecutable suelto
+    en ~/.local/bin), y dentro del sandbox la carpeta personal está tapada. Se
+    destapa lo justo para poder ejecutarlos: el archivo del programa y, si es de
+    un entorno virtual de Python, ese entorno. Nunca una carpeta de uso general
+    (~/.local, ~/bin): ahí hay más cosas que el programa.
+    """
+    visible: list[str] = []
+    for tool in tools:
+        if not tool:
+            continue
+        real = os.path.realpath(tool)
+        wanted = [tool] if under_home(tool) else []
+        if under_home(real):
+            launcher = Path(real)
+            venv = launcher.parent.parent
+            if launcher.parent.name == "bin" and (venv / "pyvenv.cfg").is_file() and under_home(str(venv)):
+                wanted.append(str(venv))
+            else:
+                wanted.append(real)
+        for path in wanted:
+            if path not in visible:
+                visible.append(path)
+    return visible
+
+
+HIDDEN_TOOL_HINT = (
+    "yt-dlp está instalado dentro de tu carpeta personal de una forma que el aislamiento no puede usar. "
+    "Instálalo con pipx o para todo el sistema (por ejemplo en /usr/local/bin) y reinicia el navegador."
+)
+
+
+def sandbox_command(
+    bwrap: str, out_dir: Path | None, private_dir: str | None, visible: list[str] | tuple = ()
+) -> list[str]:
+    """Prefijo de bubblewrap para aislar a yt-dlp y ffmpeg (solo Linux).
 
     Dentro ven el sistema en solo lectura, no ven la carpeta personal ni la de
     ejecución (claves SSH, perfiles del navegador, sockets de sesión) y solo
     pueden escribir en la carpeta de destino. Si este ayudante muere, mueren.
+    Sin `out_dir` no pueden escribir en ningún sitio: así se le pregunta la versión.
+    `visible` es lo que se destapa de la carpeta personal, en solo lectura: los
+    propios programas, si están instalados ahí (ver `home_visible`).
     """
     hidden = [str(Path.home())]
     runtime = os.environ.get("XDG_RUNTIME_DIR")
@@ -474,11 +792,14 @@ def sandbox_command(bwrap: str, out_dir: Path, private_dir: str | None) -> list[
     ]  # fmt: skip
     for path in hidden:
         command += ["--tmpfs", path]
+    for path in visible:
+        command += ["--ro-bind", path, path]
     # Lo único escribible, montado encima de lo que se acaba de tapar.
-    command += ["--bind", str(out_dir), str(out_dir)]
+    if out_dir is not None:
+        command += ["--bind", str(out_dir), str(out_dir)]
     if private_dir:
         command += ["--bind", private_dir, private_dir]
-    command += ["--chdir", str(out_dir), "--"]
+    command += ["--chdir", str(out_dir) if out_dir is not None else "/", "--"]
     return command
 
 
@@ -499,6 +820,109 @@ def sandbox_usable(bwrap: str | None) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0
+
+
+# --- Procesos ---------------------------------------------------------------
+
+
+def spawn_options() -> dict:
+    """Cómo lanzar un proceso para poder pararlo entero después, y sin abrir ventanas."""
+    if IS_WINDOWS:
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+    return {"start_new_session": True}  # grupo propio
+
+
+def quiet_options() -> dict:
+    """Para un proceso corto: en Windows, que no parpadee una consola."""
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if IS_WINDOWS else {}
+
+
+def terminate_group(process: subprocess.Popen) -> None:
+    """Para yt-dlp y lo que haya lanzado (ffmpeg). Primero por las buenas."""
+    if IS_WINDOWS:
+        # Windows no tiene grupos que señalar: taskkill recorre el árbol de procesos.
+        taskkill = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "taskkill.exe")
+        try:
+            subprocess.run(
+                [taskkill, "/PID", str(process.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=10,
+                check=False,
+                **quiet_options(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    try:
+        process.wait(timeout=4)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def parse_probe(text: str) -> dict:
+    """Lo que cuenta `yt-dlp --verbose` de sí mismo: versión y si puede descifrar AES-128."""
+    version = re.search(r"^\[debug\] yt-dlp version (?:\S+@)?(\S+)", text, re.MULTILINE)
+    libraries = re.search(r"^\[debug\] Optional libraries: (.*)$", text, re.MULTILINE)
+    return {
+        "version": version.group(1) if version else None,
+        "crypto": bool(re.search(r"\bCrypto(?:dome)?-", libraries.group(1))) if libraries else None,
+    }
+
+
+def probe_ytdlp(config: dict) -> dict:
+    """Pregunta a yt-dlp, tal como correrá en una descarga, qué versión es y qué trae.
+
+    Se le pregunta a él y no al Python de este script: en macOS (Homebrew) y en
+    Windows (yt-dlp.exe) lleva su propio Python con sus propios módulos.
+    """
+    found = {"version": None, "crypto": None}
+    if config.get("ytDlp"):
+        command = [config["ytDlp"], "--ignore-config", "--verbose"]
+        if config.get("sandboxed"):
+            command = sandbox_command(config["bwrap"], None, None, config.get("visible", ())) + command
+        try:
+            result = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=PROBE_TIMEOUT,
+                check=False,
+                env=child_env(),
+                **quiet_options(),
+            )
+            found = parse_probe(result.stdout or "")
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if found["crypto"] is None:
+        found["crypto"] = crypto_available()
+    return found
+
+
+def reveal_command(target: Path) -> list[str] | None:
+    """Con qué se enseña un archivo descargado en macOS y Linux. En Windows no hace falta comando."""
+    folder = target if target.is_dir() else target.parent
+    if IS_MAC:
+        # -R lo selecciona en el Finder.
+        return ["/usr/bin/open", "-R", str(target)] if target.is_file() else ["/usr/bin/open", str(folder)]
+    opener = which("xdg-open")
+    return [opener, str(folder)] if opener else None
 
 
 # --- Descargas --------------------------------------------------------------
@@ -525,6 +949,7 @@ class Download(threading.Thread):
         out_dir: Path = self.config["outDir"]
         private_dir = None
         stem = None
+        started = False
         result: dict = {"type": "error", "id": self.id, "message": "La descarga no llegó a empezar"}
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -536,12 +961,12 @@ class Download(threading.Thread):
                 private_dir = tempfile.mkdtemp(prefix=f"job-{os.getpid()}-", dir=private_root())  # 0700
                 cookie_file = os.path.join(private_dir, "cookies.txt")
                 fd = os.open(cookie_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                     handle.write(netscape_cookies(cookies))
 
             command = build_command(self.config, self.job, cookie_file, stem)
             if self.config.get("sandboxed"):
-                command = sandbox_command(self.config["bwrap"], out_dir, private_dir) + command
+                command = sandbox_command(self.config["bwrap"], out_dir, private_dir, self.config.get("visible", ())) + command
             with self._lock:
                 if self.cancelled:
                     result = {"type": "cancelled", "id": self.id}
@@ -554,8 +979,10 @@ class Download(threading.Thread):
                         text=True,
                         encoding="utf-8",
                         errors="replace",
-                        start_new_session=True,  # grupo propio, para poder pararlo entero
+                        env=child_env(),
+                        **spawn_options(),
                     )
+                    started = True
             if self.process:
                 result = self._follow(self.process, out_dir, stem)
         except Exception as error:  # noqa: BLE001 - cualquier fallo se le cuenta al usuario
@@ -566,6 +993,8 @@ class Download(threading.Thread):
             if private_dir:
                 shutil.rmtree(private_dir, ignore_errors=True)
             if stem:
+                if started and result.get("type") != "done":
+                    cleanup_leftovers(out_dir, stem, everything=result.get("type") == "cancelled")
                 release_stem(out_dir, stem)
         send(result)
 
@@ -576,9 +1005,10 @@ class Download(threading.Thread):
         last_sent = 0.0
         stage = "downloading"
         needs_crypto = False
+        plan = Plan()
         assert process.stdout is not None
         for raw in process.stdout:
-            line = raw.rstrip("\n")
+            line = raw.rstrip("\r\n")
             now = time.monotonic()
             if DELEGATION_MARK in line:
                 needs_crypto = True
@@ -587,11 +1017,17 @@ class Download(threading.Thread):
                     # vista de otros procesos. Se para aquí y se le explica al usuario.
                     terminate_group(process)
                     break
+            elif line.startswith(PLAN_PREFIX):
+                plan.load(line)
             elif line.startswith(PROGRESS_PREFIX):
                 progress = parse_progress(line)
-                if progress and now - last_sent >= PROGRESS_INTERVAL:
-                    last_sent = now
-                    send({"type": "progress", "id": self.id, "stage": "downloading", **progress})
+                if progress:
+                    format_id = progress.pop("formatId")
+                    # El recuento de partes se lleva siempre, aunque esta línea no se envíe.
+                    progress["percent"] = plan.overall(format_id, progress["percent"])
+                    if now - last_sent >= PROGRESS_INTERVAL:
+                        last_sent = now
+                        send({"type": "progress", "id": self.id, "stage": "downloading", **progress})
             elif line.startswith(POST_PREFIX):
                 if stage != "processing":
                     stage = "processing"
@@ -610,67 +1046,73 @@ class Download(threading.Thread):
         if self.cancelled:
             return {"type": "cancelled", "id": self.id}
         if code == 0:
-            if not final_path:
-                found = sorted(out_dir.glob(glob_escape(stem) + ".*"))
+            if not (final_path and os.path.isfile(final_path)):
+                # yt-dlp no dijo la ruta, o llegó ilegible: se busca por el nombre apartado.
+                found = sorted(
+                    path
+                    for path in out_dir.glob(glob_escape(stem) + ".*")
+                    if path.is_file() and not PARTIAL_RE.search(path.name)
+                )
                 final_path = str(found[0]) if found else None
-            if final_path and os.path.isfile(final_path):
+            if final_path:
                 return {"type": "done", "id": self.id, "path": final_path, "size": os.path.getsize(final_path)}
             last_error = last_error or "yt-dlp terminó sin dejar ningún archivo"
         return {"type": "error", "id": self.id, "message": explain_failure(last_error, code, needs_crypto)}
 
 
-def terminate_group(process: subprocess.Popen) -> None:
-    """Para yt-dlp y lo que haya lanzado (ffmpeg). Primero por las buenas."""
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        return
-    try:
-        process.wait(timeout=4)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-
-
 class Host:
     def __init__(self) -> None:
         self.config = load_config()
-        self.config["sandboxed"] = self.config["sandbox"] and sandbox_usable(self.config["bwrap"])
+        self.config["sandboxed"] = bool(self.config["sandbox"] and sandbox_usable(self.config["bwrap"]))
+        self.config["visible"] = (
+            home_visible([self.config["ytDlp"], self.config["ffmpeg"]]) if self.config["sandboxed"] else []
+        )
         self.config["jsRuntime"] = find_js_runtime(self.config["sandboxed"])
         self.downloads: dict[str, Download] = {}
+        self._probe: dict | None = None
         try:
             purge_stale(private_root())
         except OSError:
             pass  # Sin carpeta privada no hay restos que limpiar; la descarga lo dirá si falla.
 
-    def tool_version(self) -> str | None:
-        if not self.config["ytDlp"]:
-            return None
-        try:
-            return subprocess.run(
-                [self.config["ytDlp"], "--version"], capture_output=True, text=True, timeout=15, check=False
-            ).stdout.strip() or None
-        except (OSError, subprocess.SubprocessError):
-            return None
+    def probe(self) -> dict:
+        """Versión y capacidades de yt-dlp. Tarda en torno a un segundo: una vez por proceso."""
+        if self._probe is None:
+            self._probe = probe_ytdlp(self.config)
+        return self._probe
+
+    def tool_hidden(self) -> bool:
+        """yt-dlp existe, pero aislado no arranca: está en la carpeta personal y no basta con destaparlo."""
+        tool = self.config["ytDlp"]
+        return bool(
+            tool
+            and self.config["sandboxed"]
+            and self.probe()["version"] is None
+            and (under_home(tool) or under_home(os.path.realpath(tool)))
+        )
+
+    def status(self) -> dict:
+        probe = self.probe()
+        return {
+            "type": "pong",
+            "version": VERSION,
+            "platform": platform_name(),
+            "features": list(FEATURES),
+            "ytDlp": probe["version"],
+            "ffmpeg": bool(self.config["ffmpeg"]),
+            "crypto": bool(probe["crypto"]),
+            "sandbox": bool(self.config["sandboxed"]),
+            "cookiesInMemory": cookies_in_memory(),
+            "jsRuntime": self.config["jsRuntime"][0] if self.config["jsRuntime"] else None,
+            "outDir": str(self.config["outDir"]),
+            # Solo cuando hay algo que arreglar y se sabe qué es.
+            **({"problem": HIDDEN_TOOL_HINT} if self.tool_hidden() else {}),
+        }
 
     def handle(self, message: dict) -> None:
         kind = message.get("type")
         if kind == "ping":
-            send(
-                {
-                    "type": "pong",
-                    "version": VERSION,
-                    "ytDlp": self.tool_version(),
-                    "ffmpeg": bool(self.config["ffmpeg"]),
-                    "crypto": crypto_available(),
-                    "sandbox": bool(self.config["sandboxed"]),
-                    "cookiesInMemory": cookies_in_memory(),
-                    "jsRuntime": self.config["jsRuntime"][0] if self.config["jsRuntime"] else None,
-                    "outDir": str(self.config["outDir"]),
-                }
-            )
+            send(self.status())
         elif kind == "download":
             self.start(message)
         elif kind == "cancel":
@@ -690,6 +1132,10 @@ class Host:
             message["url"] = validate_url(message.get("url"))
             if not self.config["ytDlp"]:
                 raise Invalid("No se encuentra yt-dlp en este equipo")
+            if self.tool_hidden():
+                raise Invalid(HIDDEN_TOOL_HINT)
+            if job_mode(message) == "audio" and not self.config["ffmpeg"]:
+                raise Invalid("Para guardar solo el audio hace falta ffmpeg, y no está en este equipo")
             self.downloads = {k: d for k, d in self.downloads.items() if d.is_alive()}
             if job_id in self.downloads:
                 raise Invalid("Esa descarga ya está en marcha")
@@ -703,8 +1149,8 @@ class Host:
         download.start()
 
     def reveal(self, path: object) -> None:
-        """Abre la carpeta de un archivo descargado, solo si está dentro del destino."""
-        if not isinstance(path, str) or not shutil.which("xdg-open"):
+        """Enseña un archivo descargado en su carpeta, solo si está dentro del destino."""
+        if not isinstance(path, str):
             return
         try:
             target = Path(path).resolve()
@@ -713,14 +1159,22 @@ class Host:
             return
         if target != out_dir and out_dir not in target.parents:
             return
-        folder = target if target.is_dir() else target.parent
-        subprocess.Popen(
-            ["xdg-open", str(folder)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        try:
+            if IS_WINDOWS:
+                # Abre la carpeta en el Explorador, sin componer ninguna línea de comandos.
+                os.startfile(str(target if target.is_dir() else target.parent))  # noqa: S606
+                return
+            command = reveal_command(target)
+            if command:
+                subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+        except OSError:
+            pass  # No poder abrir la carpeta no es motivo para tumbar el ayudante.
 
     def shutdown(self) -> None:
         for download in self.downloads.values():
@@ -736,9 +1190,53 @@ def caller_allowed(argv: list[str]) -> bool:
     return any(arg in ALLOWED_CALLERS for arg in argv[1:])
 
 
-def main() -> int:
-    if not caller_allowed(sys.argv):
+def check() -> int:
+    """`--check`: qué ha encontrado el ayudante en este equipo, para leerlo en una terminal."""
+    try:
+        sys.stdout.reconfigure(errors="replace")  # una consola antigua de Windows no pinta todo
+    except (AttributeError, ValueError):
+        pass
+    host = Host()
+    status = host.status()
+    config = host.config
+    missing = "NO ENCONTRADO"
+    runtime = config["jsRuntime"]
+    tool = config["ytDlp"]
+    version = status["ytDlp"] or "versión desconocida"
+    python = sys.version.split()[0]
+    if status["sandbox"]:
+        isolation = "sí (bubblewrap)"
+    elif IS_WINDOWS or IS_MAC:
+        isolation = "no (solo existe en Linux)"
+    else:
+        isolation = "no" if config["bwrap"] else "no (falta bubblewrap)"
+    lines = [
+        f"Offloader, ayudante local {VERSION} ({status['platform']}, Python {python})",
+        f"  Configuración:       {config_path()}",
+        f"  Carpeta de destino:  {config['outDir']}",
+        "  yt-dlp:              " + (f"{version} ({tool})" if tool else missing),
+        "  ffmpeg:              " + (config["ffmpeg"] or missing),
+        "  Descifrado AES-128:  " + ("sí" if status["crypto"] else "no (falta pycryptodomex)"),
+        "  Motor de JavaScript: "
+        + (f"{runtime[0]} ({runtime[1]})" if runtime else "ninguno (YouTube puede ofrecer menos calidades)"),
+        "  Aislamiento:         " + isolation,
+    ]
+    if host.tool_hidden():
+        lines.append("  AVISO: " + HIDDEN_TOOL_HINT)
+    print("\n".join(lines))
+    return 0 if config["ytDlp"] and config["ffmpeg"] and not host.tool_hidden() else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv if argv is None else argv
+    if "--version" in argv[1:]:
+        print(VERSION)
+        return 0
+    if "--check" in argv[1:]:
+        return check()
+    if not caller_allowed(argv):
         return 2
+    binary_stdio()
     host = Host()
     signal.signal(signal.SIGTERM, lambda *_: (host.shutdown(), sys.exit(0)))
     try:

@@ -165,6 +165,15 @@ export type BackgroundMessage = { type: 'rescan' } | { type: 'toast'; toast: Toa
 
 // --- Descargas ---------------------------------------------------------------
 
+/** Qué se guarda: el vídeo entero o solo su audio. */
+export type DownloadMode = 'video' | 'audio';
+export type AudioFormat = 'mp3' | 'm4a' | 'opus';
+export type VideoContainer = 'mp4' | 'mkv';
+/** Sistema en el que corre el navegador (o el ayudante): de él dependen rutas e instrucciones. */
+export type Os = 'linux' | 'mac' | 'win' | 'other';
+/** Lo que un ayudante puede anunciar que sabe hacer además de bajar vídeo. */
+export type HelperFeature = 'audio' | 'container' | 'subtitles';
+
 export type JobStatus = 'starting' | 'downloading' | 'processing' | 'done' | 'error' | 'cancelled';
 
 /** Una descarga, en curso o terminada. Nunca guarda cookies ni cabeceras. */
@@ -191,12 +200,18 @@ export interface DownloadJob {
   viaGesture?: boolean;
   /** Candidato del que salió, para no lanzar dos veces el mismo con el gesto. */
   candidateId?: string;
+  /** Solo se guarda el audio. */
+  mode?: 'audio';
 }
 
 /** Lo que responde el ayudante local a un `ping`. */
 export interface HelperStatus {
   available: boolean;
   version?: string;
+  /** Sistema del ayudante. Uno anterior a la 0.2 no lo dice (y solo existía para Linux). */
+  platform?: Os;
+  /** Lo que sabe hacer además de bajar vídeo. Uno antiguo no anuncia nada. */
+  features?: string[];
   ytDlp?: string | null;
   ffmpeg?: boolean;
   /** yt-dlp puede descifrar HLS con AES-128 (tiene pycryptodomex). */
@@ -208,6 +223,8 @@ export interface HelperStatus {
   /** Las cookies de una descarga se guardan en memoria, no en disco. */
   cookiesInMemory?: boolean;
   outDir?: string;
+  /** Responde, pero algo le impide descargar y sabe explicarlo (yt-dlp instalado donde no puede usarlo). */
+  problem?: string;
   /** Por qué no está disponible. */
   error?: string;
 }
@@ -233,6 +250,12 @@ export type HostRequest =
       url: string;
       name: string;
       maxHeight?: number;
+      /** Lo que sigue solo se manda si el ayudante lo anuncia en `features`. */
+      mode?: DownloadMode;
+      audioFormat?: AudioFormat;
+      container?: VideoContainer;
+      /** Idiomas de los subtítulos a incrustar. */
+      subtitles?: string[];
       headers: { referer?: string; origin?: string; userAgent?: string };
       cookies: HostCookie[];
     }
@@ -244,6 +267,8 @@ export type HostEvent =
   | {
       type: 'pong';
       version: string;
+      platform?: Os;
+      features?: string[];
       ytDlp: string | null;
       ffmpeg: boolean;
       crypto?: boolean;
@@ -251,6 +276,8 @@ export type HostEvent =
       cookiesInMemory?: boolean;
       jsRuntime?: string | null;
       outDir: string;
+      /** Algo que impide descargar y que el ayudante sabe explicar. */
+      problem?: string;
     }
   | {
       type: 'progress';
@@ -274,11 +301,16 @@ export type PopupRequest =
       candidateId: string;
       name: string;
       maxHeight?: number;
+      /** Sin decirlo, vídeo. */
+      mode?: DownloadMode;
       /** Usar las cookies del usuario. Si no se dice, decide el tipo de candidato. */
       useSession?: boolean;
     }
-  /** Probar con la dirección de la pestaña, sin candidato: la URL la pone el background. */
-  | { type: 'download-page'; tabId: number; name: string; maxHeight?: number; useSession?: boolean }
+  /**
+   * Probar con la dirección de la pestaña, sin candidato: la URL la pone el
+   * background. Sin calidad ni modo, valen los de las opciones.
+   */
+  | { type: 'download-page'; tabId: number; name: string; maxHeight?: number; mode?: DownloadMode; useSession?: boolean }
   | { type: 'cancel'; jobId: string }
   | { type: 'reveal'; jobId: string }
   | { type: 'clear-finished' };

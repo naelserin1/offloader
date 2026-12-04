@@ -1,18 +1,46 @@
-import type { PageReport, TabState } from './types';
+import type { Os, PageReport, TabState } from './types';
 
 /** Dirección pública del proyecto: de ahí se descarga el ayudante local. */
 export const PROJECT_URL = 'https://github.com/naelserin1/offloader';
 
+/**
+ * Las instrucciones dependen del sistema: cada uno instala las cosas a su manera.
+ * `os` es el del navegador (`runtime.getPlatformInfo`) o, si responde, el del ayudante.
+ */
+export function osFromPlatform(name: string | undefined): Os {
+  return name === 'mac' || name === 'win' || name === 'linux' ? name : 'other';
+}
+
+/** Cómo se llama el instalador del ayudante en cada sistema. */
+export function installerName(os: Os): string {
+  return os === 'win' ? 'host\\install.bat' : 'host/install.sh';
+}
+
 /** Qué hacer cuando falta el ayudante. Lo dicen el popup, el panel de seguridad y el error de una descarga. */
-export const HELPER_MISSING_HINT = `Descárgalo de ${PROJECT_URL.replace('https://', '')}, ejecuta host/install.sh y vuelve a abrir Offloader.`;
+export function helperMissingHint(os: Os): string {
+  return `Descárgalo de ${PROJECT_URL.replace('https://', '')}, ejecuta ${installerName(os)} y vuelve a abrir Offloader.`;
+}
 
 /** Qué falta para bajar un vídeo cifrado con AES-128 cuando el ayudante no puede descifrar. */
-export const CRYPTO_HINT =
-  'Va cifrado con AES-128 y al ayudante le falta el módulo para descifrarlo. Instálalo con: sudo pacman -S python-pycryptodomex';
+export function cryptoHint(os: Os): string {
+  const what = 'Va cifrado con AES-128 y a yt-dlp le falta el módulo para descifrarlo (pycryptodomex). ';
+  if (os === 'win') return `${what}El yt-dlp.exe oficial ya lo trae: winget install yt-dlp.yt-dlp`;
+  if (os === 'mac') return `${what}El yt-dlp de Homebrew ya lo trae: brew install yt-dlp`;
+  return `${what}Instálalo con: sudo pacman -S python-pycryptodomex (Arch), sudo apt install python3-pycryptodome (Debian, Ubuntu) o sudo dnf install python3-pycryptodomex (Fedora)`;
+}
 
 /** YouTube sin motor de JavaScript: funciona, pero yt-dlp avisa de que puede ofrecer menos. */
-export const JS_RUNTIME_HINT =
-  'Sin un motor de JavaScript, YouTube puede ofrecer menos calidades o fallar. Para evitarlo: sudo pacman -S deno yt-dlp-ejs';
+export function jsRuntimeHint(os: Os): string {
+  const what = 'Sin un motor de JavaScript, YouTube puede ofrecer menos calidades o fallar. Para evitarlo, instala Deno: ';
+  if (os === 'win') return `${what}winget install DenoLand.Deno`;
+  if (os === 'mac') return `${what}brew install deno`;
+  return `${what}sudo pacman -S deno yt-dlp-ejs (Arch) o las instrucciones de deno.com en otras distribuciones`;
+}
+
+/** La tecla del gesto: en un Mac, Alt es la tecla Opción. */
+export function gestureKey(os: Os): string {
+  return os === 'mac' ? '⌥ Opción' : 'Alt';
+}
 
 export interface Hint {
   kind: 'permission' | 'unreadable' | 'reload' | 'play';

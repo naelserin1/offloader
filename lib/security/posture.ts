@@ -1,5 +1,5 @@
-import { HELPER_MISSING_HINT } from '../hints';
-import type { HelperStatus } from '../types';
+import { helperMissingHint } from '../hints';
+import type { HelperStatus, Os } from '../types';
 import { siteOf } from './origin';
 
 /**
@@ -10,7 +10,11 @@ export interface Seal {
   id: 'power' | 'isolation' | 'session' | 'scope' | 'drm' | 'privacy';
   /** Dos o tres palabras, para el sello. */
   label: string;
-  state: 'ok' | 'warn' | 'off';
+  /**
+   * `warn` es algo que el usuario puede arreglar. `info` es un límite del
+   * sistema en el que está: se dice, pero no hay nada que hacer.
+   */
+  state: 'ok' | 'warn' | 'info' | 'off';
   /** Una frase que explica qué significa y, si hace falta, qué hacer. */
   detail: string;
 }
@@ -20,9 +24,15 @@ export interface PostureInput {
   /** `undefined` mientras el ayudante no ha respondido. */
   helper: HelperStatus | undefined;
   pageUrl: string;
+  /** Sistema del navegador, para decir cómo se instala lo que falte. */
+  os?: Os;
 }
 
-export function securityPosture({ enabled, helper, pageUrl }: PostureInput): Seal[] {
+const SYSTEM_NAME: Record<Os, string> = { linux: 'Linux', mac: 'macOS', win: 'Windows', other: 'este sistema' };
+
+export function securityPosture({ enabled, helper, pageUrl, os = 'linux' }: PostureInput): Seal[] {
+  // Un ayudante anterior a la 0.2 no dice su sistema; solo existía para Linux.
+  const helperOs: Os = helper?.platform ?? 'linux';
   if (!enabled) {
     return [
       {
@@ -43,7 +53,7 @@ export function securityPosture({ enabled, helper, pageUrl }: PostureInput): Sea
       id: 'isolation',
       label: 'Sin ayudante',
       state: 'off',
-      detail: `El ayudante local no está instalado: no se puede descargar. ${HELPER_MISSING_HINT}`,
+      detail: `El ayudante local no está instalado: no se puede descargar. ${helperMissingHint(os)}`,
     });
   } else if (helper.sandbox) {
     seals.push({
@@ -52,31 +62,46 @@ export function securityPosture({ enabled, helper, pageUrl }: PostureInput): Sea
       state: 'ok',
       detail: `yt-dlp y ffmpeg corren en un sandbox: no ven tu carpeta personal y solo pueden escribir en ${helper.outDir ?? 'la carpeta de destino'}.`,
     });
-  } else {
+  } else if (helperOs === 'linux') {
     seals.push({
       id: 'isolation',
       label: 'Sin aislar',
       state: 'warn',
-      detail: 'yt-dlp y ffmpeg corren con todos tus permisos. Para aislarlos instala bubblewrap: sudo pacman -S bubblewrap',
+      detail:
+        'yt-dlp y ffmpeg corren con todos tus permisos. Para aislarlos instala bubblewrap con el gestor de paquetes de tu sistema (en Arch: sudo pacman -S bubblewrap; en Debian o Ubuntu: sudo apt install bubblewrap).',
+    });
+  } else {
+    seals.push({
+      id: 'isolation',
+      label: 'Sin aislar',
+      state: 'info',
+      detail: `En ${SYSTEM_NAME[helperOs]} yt-dlp y ffmpeg corren con los permisos de tu usuario: el aislamiento solo existe en Linux.`,
     });
   }
 
   if (helper?.available) {
-    seals.push(
-      helper.cookiesInMemory
-        ? {
-            id: 'session',
-            label: 'Sesión en memoria',
-            state: 'ok',
-            detail: 'Tus cookies solo se pasan al ayudante al descargar, viven en memoria y se borran antes de que la descarga se dé por terminada.',
-          }
-        : {
-            id: 'session',
-            label: 'Sesión en temporal',
-            state: 'warn',
-            detail: 'Tus cookies se guardan en un archivo temporal privado mientras dura la descarga y se borran al acabar. No hay carpeta de memoria del usuario disponible.',
-          },
-    );
+    if (helper.cookiesInMemory) {
+      seals.push({
+        id: 'session',
+        label: 'Sesión en memoria',
+        state: 'ok',
+        detail: 'Tus cookies solo se pasan al ayudante al descargar, viven en memoria y se borran antes de que la descarga se dé por terminada.',
+      });
+    } else if (helperOs === 'linux') {
+      seals.push({
+        id: 'session',
+        label: 'Sesión en temporal',
+        state: 'warn',
+        detail: 'Tus cookies se guardan en un archivo temporal privado mientras dura la descarga y se borran al acabar. No hay carpeta de memoria del usuario disponible.',
+      });
+    } else {
+      seals.push({
+        id: 'session',
+        label: 'Sesión en temporal',
+        state: 'info',
+        detail: `Tus cookies se guardan en un archivo privado de la carpeta temporal de tu usuario mientras dura la descarga y se borran antes de darla por terminada. En ${SYSTEM_NAME[helperOs]} no hay una carpeta en memoria para eso.`,
+      });
+    }
   }
 
   const site = siteOf(pageUrl);

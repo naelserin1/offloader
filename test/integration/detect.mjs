@@ -111,8 +111,8 @@ async function run(browser, site) {
     `[...document.querySelectorAll('.candidate[data-kind="hls"] .quality')].map((k) => [k.textContent, k.getAttribute('aria-pressed')])`,
   );
   check(
-    'enseña las calidades como teclas, con "Mejor" elegida',
-    JSON.stringify(qualityKeys) === JSON.stringify([['Mejor', 'true'], ['360p', 'false'], ['180p', 'false']]),
+    'enseña las calidades como teclas, con "Mejor" elegida, y "Audio" al final',
+    JSON.stringify(qualityKeys) === JSON.stringify([['Mejor', 'true'], ['360p', 'false'], ['180p', 'false'], ['Audio', 'false']]),
     qualityKeys,
   );
   check('dice cuál está en un iframe', listText.includes('en un iframe'), listText);

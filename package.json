@@ -1,8 +1,8 @@
 {
   "name": "offloader",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Descarga el vídeo que estás viendo para tenerlo offline.",
+  "description": "Descarga el vídeo que estás viendo, o solo su audio, para tenerlo offline.",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -13,9 +13,11 @@
     "build:firefox": "wxt build -b firefox",
     "build:chromium": "wxt build",
     "zip": "wxt zip -b firefox",
+    "zip:chromium": "wxt zip",
+    "zip:helper": "python3 scripts/package-helper.py",
     "compile": "tsc --noEmit",
     "test": "vitest run",
-    "test:host": "python -m unittest host/test_host.py",
+    "test:host": "python3 -m unittest discover -s host -p \"test_*.py\"",
     "test:integration": "npm run build && node test/integration/detect.mjs && node test/integration/download.mjs",
     "postinstall": "wxt prepare"
   },

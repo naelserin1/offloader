@@ -47,7 +47,7 @@ package.
 | Path                 | Contents                                                                   |
 | -------------------- | -------------------------------------------------------------------------- |
 | `wxt.config.ts`      | Manifest (permissions, CSP, `browser_specific_settings`) and build options |
-| `entrypoints/`       | Background script, content script and popup                                |
+| `entrypoints/`       | Background script, content script, popup and options page                  |
 | `lib/`               | Detection, download bookkeeping, security rules, UI helpers                |
 | `public/`, `assets/` | Icons (PNG) and their SVG sources                                          |
 | `host/`              | The optional native messaging application (see below)                      |
@@ -58,16 +58,20 @@ Comments and UI strings are in Spanish; identifiers are in English.
 
 `host/offloader_host.py` is the companion application the extension talks to
 through native messaging (`com.offloader.host`). It is **not** part of the
-extension package: users install it separately with `host/install.sh`. It is
-included here so that what it does with the data it receives can be reviewed.
+extension package: users install it separately with `host/install.py` (through
+the `host/install.sh` or `host\install.bat` wrappers), on Linux, macOS or
+Windows. It is included here so that what it does with the data it receives can
+be reviewed.
 
-- Python 3, standard library only.
-- Runs `yt-dlp` as a subprocess (argument list, never a shell) inside a
-  bubblewrap sandbox when available.
-- Receives, per download: the media URL, a file name, a quality cap, three
-  request headers (`Referer`, `Origin`, `User-Agent`) and the cookies needed for
-  that URL. Cookies are written to a `0600` file under `$XDG_RUNTIME_DIR` and
-  deleted before the download is reported as finished.
+- Python 3.9+, standard library only.
+- Runs `yt-dlp` as a subprocess (argument list, never a shell); on Linux, inside
+  a bubblewrap sandbox when available.
+- Receives, per download: the media URL, a file name, three request headers
+  (`Referer`, `Origin`, `User-Agent`), the cookies needed for that URL, and the
+  user's choices (quality cap, video or audio only, container, subtitle
+  languages). Cookies are written to a `0600` file in a user-only directory
+  (`$XDG_RUNTIME_DIR` on Linux, the user's temporary directory on macOS and
+  Windows) and deleted before the download is reported as finished.
 - Makes no network connection of its own; only `yt-dlp` contacts the site the
   video comes from.
 

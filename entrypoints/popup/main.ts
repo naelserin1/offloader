@@ -10,15 +10,26 @@ import { readJobs, watchJobs } from '@/lib/download/jobs-store';
 import { proposeName } from '@/lib/filename';
 import { formatEta, formatSize, formatSpeed, hostOf, kindLabel, qualityOptions, shortName } from '@/lib/format';
 import { pageProviderById } from '@/lib/detect/pages';
+import { OUTDATED_HINT, defaultHeight, helperOutdated, supports } from '@/lib/download/options';
 import { defaultSession } from '@/lib/download/session';
-import { CRYPTO_HINT, HELPER_MISSING_HINT, JS_RUNTIME_HINT, PROJECT_URL, emptyHint } from '@/lib/hints';
+import {
+  PROJECT_URL,
+  cryptoHint,
+  emptyHint,
+  gestureKey,
+  helperMissingHint,
+  jsRuntimeHint,
+  osFromPlatform,
+} from '@/lib/hints';
 import { securityPosture } from '@/lib/security/posture';
-import { readSettings, watchSettings, writeSettings } from '@/lib/settings';
+import { DEFAULT_SETTINGS, readSettings, watchSettings, writeSettings, type Settings } from '@/lib/settings';
+import { processingText } from '@/lib/ui/toast-state';
 import type {
   Candidate,
   DownloadJob,
   FrameReport,
   HelperStatus,
+  Os,
   PageReport,
   PopupRequest,
   PopupResponse,
@@ -51,7 +62,10 @@ const countDownloads = $('#count-downloads');
 const countSecurity = $('#count-security');
 const tryPage = $<HTMLButtonElement>('#try-page');
 const tryPageError = $('#try-page-error');
+const gestureTip = $('#gesture-tip');
+const gestureKeyLabel = $('#gesture-key');
 $('#version').textContent = `v${version}`;
+$<HTMLButtonElement>('#open-options').addEventListener('click', () => void browser.runtime.openOptionsPage());
 
 // --- Pestañas ------------------------------------------------------------------
 
@@ -105,10 +119,16 @@ let page: PageReport | undefined;
 /** Estado del ayudante local; `undefined` mientras no ha respondido. */
 let helper: HelperStatus | undefined;
 let enabled = true;
+/** Opciones del usuario: de ahí sale qué tecla aparece marcada. */
+let settings: Settings = DEFAULT_SETTINGS;
+/** Sistema del navegador, para decir cómo se instala lo que falte. */
+let os: Os = 'other';
 let nameEdited = false;
 
-/** Calidad elegida y último error por candidato: sobreviven a los repintados de la lista. */
-const chosenQuality = new Map<string, number>();
+/** Lo que se va a guardar de un vídeo: la mejor calidad, un tope de altura o solo el audio. */
+type Choice = number | 'best' | 'audio';
+/** Elección y último error por candidato: sobreviven a los repintados de la lista. */
+const chosen = new Map<string, Choice>();
 const rowErrors = new Map<string, string>();
 const sessionChoice = new Map<string, boolean>();
 const startingRows = new Set<string>();
@@ -172,7 +192,21 @@ async function setPower(on: boolean): Promise<void> {
 
 // --- Lista de vídeos ---------------------------------------------------------
 
+/** Alturas entre las que se puede elegir para un candidato. Vacío si no se conocen. */
+function heightsOf(candidate: Candidate): number[] {
+  return byAddress(candidate) ? STANDARD_HEIGHTS : qualityOptions(candidate.manifest?.variants ?? []);
+}
+
+/** Lo que el usuario eligió para este vídeo o, si no ha tocado nada, lo que dicen las opciones. */
+function choiceOf(candidate: Candidate): Choice {
+  const picked = chosen.get(candidate.id);
+  if (picked !== undefined) return picked;
+  if (settings.mode === 'audio' && supports(helper, 'audio')) return 'audio';
+  return defaultHeight(heightsOf(candidate), settings.maxHeight) ?? 'best';
+}
+
 async function startDownload(candidate: Candidate): Promise<void> {
+  const choice = choiceOf(candidate);
   startingRows.add(candidate.id);
   rowErrors.delete(candidate.id);
   renderList(true);
@@ -181,7 +215,7 @@ async function startDownload(candidate: Candidate): Promise<void> {
     tabId: tabId!,
     candidateId: candidate.id,
     name: nameInput.value,
-    maxHeight: chosenQuality.get(candidate.id),
+    ...(choice === 'audio' ? { mode: 'audio' as const } : typeof choice === 'number' ? { maxHeight: choice } : {}),
     // Solo se manda cuando el usuario puede elegirlo; si no, decide el background.
     ...(candidate.kind === 'page' ? { useSession: sessionChoice.get(candidate.id) ?? defaultSession(candidate) } : {}),
   });
@@ -204,23 +238,40 @@ function sessionToggle(candidate: Candidate): HTMLElement {
   return label;
 }
 
-/** Teclas de calidad: "Mejor" y una por cada altura que ofrece el manifiesto. */
-function qualityPicker(candidate: Candidate, heights: number[]): HTMLElement {
+const downloadLabel = (choice: Choice): string => (choice === 'audio' ? 'Descargar audio' : 'Descargar');
+
+/**
+ * Teclas de lo que se guarda: "Mejor" y una por cada altura que ofrece el
+ * manifiesto (o solo "Vídeo" si no se conocen), y "Audio" para quedarse con el sonido.
+ */
+function qualityPicker(candidate: Candidate, heights: number[], onPick: (choice: Choice) => void): HTMLElement {
   const group = el('div', 'qualities');
   group.setAttribute('role', 'group');
-  group.setAttribute('aria-label', 'Calidad');
-  const options: Array<{ label: string; height: number | undefined }> = [
-    { label: 'Mejor', height: undefined },
-    ...heights.map((height) => ({ label: `${height}p`, height })),
+  group.setAttribute('aria-label', 'Qué se guarda');
+  const options: Array<{ label: string; choice: Choice }> = [
+    { label: heights.length > 0 ? 'Mejor' : 'Vídeo', choice: 'best' },
+    ...heights.map((height) => ({ label: `${height}p`, choice: height })),
+    { label: 'Audio', choice: 'audio' },
   ];
+  const current = choiceOf(candidate);
   for (const option of options) {
     const key = el('button', 'quality', option.label);
     key.type = 'button';
-    key.setAttribute('aria-pressed', String(chosenQuality.get(candidate.id) === option.height));
+    key.dataset.choice = String(option.choice);
+    key.setAttribute('aria-pressed', String(current === option.choice));
+    if (option.choice === 'audio') {
+      key.classList.add('audio');
+      key.title = 'Guarda solo el sonido, en el formato elegido en las opciones';
+      // Un ayudante antiguo ignoraría la petición y bajaría el vídeo: mejor no ofrecerlo.
+      if (helper?.available === true && !supports(helper, 'audio')) {
+        key.disabled = true;
+        key.title = OUTDATED_HINT;
+      }
+    }
     key.addEventListener('click', () => {
-      if (option.height === undefined) chosenQuality.delete(candidate.id);
-      else chosenQuality.set(candidate.id, option.height);
+      chosen.set(candidate.id, option.choice);
       for (const sibling of group.children) sibling.setAttribute('aria-pressed', String(sibling === key));
+      onPick(option.choice);
     });
     group.append(key);
   }
@@ -258,23 +309,26 @@ function candidateRow(candidate: Candidate): HTMLElement {
   if (downloadable(candidate)) {
     // Calidades a la izquierda, acción a la derecha.
     const controls = el('div', 'controls');
-    const heights = byAddress(candidate) ? STANDARD_HEIGHTS : qualityOptions(candidate.manifest?.variants ?? []);
-    controls.append(heights.length > 0 ? qualityPicker(candidate, heights) : el('span'));
 
     // Cifrado estándar, pero el ayudante no tiene con qué descifrarlo: se dice antes de intentarlo.
     const needsCrypto =
       candidate.manifest?.encryption === 'aes-128' && helper?.available === true && helper.crypto === false;
     const starting = startingRows.has(candidate.id);
-    const button = el('button', 'primary download', starting ? 'Iniciando…' : 'Descargar');
+    const button = el('button', 'primary download', starting ? 'Iniciando…' : downloadLabel(choiceOf(candidate)));
     button.type = 'button';
     button.disabled = starting || helper?.available !== true || needsCrypto;
     button.addEventListener('click', () => void startDownload(candidate));
-    controls.append(button);
+    controls.append(
+      qualityPicker(candidate, heightsOf(candidate), (choice) => {
+        if (!startingRows.has(candidate.id)) button.textContent = downloadLabel(choice);
+      }),
+      button,
+    );
     row.append(controls);
-    if (needsCrypto) row.append(el('div', 'note warn crypto', CRYPTO_HINT));
+    if (needsCrypto) row.append(el('div', 'note warn crypto', cryptoHint(helper?.platform ?? os)));
     if (candidate.kind === 'page') row.append(sessionToggle(candidate));
     if (pageProviderById(candidate.provider)?.wantsJsRuntime && helper?.available && helper.jsRuntime === null) {
-      row.append(el('div', 'note js-runtime', JS_RUNTIME_HINT));
+      row.append(el('div', 'note js-runtime', jsRuntimeHint(helper.platform ?? os)));
     }
   }
 
@@ -318,6 +372,8 @@ function renderList(force = false): void {
     helper?.available,
     helper?.crypto,
     helper?.jsRuntime,
+    helper?.features,
+    [settings.mode, settings.maxHeight, os],
     page ? [page.hasPermission, page.error, page.frames.map((f) => f.videos.length)] : null,
   ]);
   if (!force && signature === listSignature) return;
@@ -351,7 +407,7 @@ function renderList(force = false): void {
 // --- Panel de seguridad ------------------------------------------------------
 
 function renderShield(): void {
-  const posture = securityPosture({ enabled, helper, pageUrl: state.pageUrl || tabUrl });
+  const posture = securityPosture({ enabled, helper, pageUrl: state.pageUrl || tabUrl, os });
   // La pestaña avisa si hay algo que revisar; el detalle está dentro.
   countSecurity.hidden = !posture.some((s) => s.state === 'warn');
   shieldList.replaceChildren(
@@ -370,6 +426,9 @@ function render(): void {
   renderList();
   renderHelper();
   renderShield();
+  // El atajo solo se anuncia si está activado, y con la tecla de este sistema.
+  gestureTip.hidden = !settings.gesture;
+  gestureKeyLabel.textContent = gestureKey(os);
   diagnostic.textContent = buildDiagnostic(state, { version, userAgent: navigator.userAgent }, page);
 }
 
@@ -378,16 +437,20 @@ function render(): void {
 function renderHelper(): void {
   let problem: string | undefined;
   const missing = helper !== undefined && !helper.available;
+  const outdated = helperOutdated(helper);
   if (missing) {
-    problem = `Falta el ayudante local, que es quien hace las descargas. ${HELPER_MISSING_HINT}`;
+    problem = `Falta el ayudante local, que es quien hace las descargas. ${helperMissingHint(os)}`;
   } else if (helper?.available && !helper.ytDlp) {
-    problem = 'El ayudante local no encuentra yt-dlp. Instálalo y vuelve a abrir Offloader.';
+    // Si el ayudante sabe por qué (instalado donde el aislamiento no llega), lo dice él.
+    problem = helper.problem ?? 'El ayudante local no encuentra yt-dlp. Instálalo y vuelve a abrir Offloader.';
   } else if (helper?.available && !helper.ffmpeg) {
     problem = 'El ayudante local no encuentra ffmpeg. Sin él, muchos vídeos no se pueden unir en un solo archivo.';
+  } else if (outdated) {
+    problem = `Tu ayudante local es de una versión anterior (${helper?.version ?? 'desconocida'}). Sigue descargando vídeo, pero sin las opciones nuevas: solo audio, MKV y subtítulos. Para actualizarlo, descarga la última versión y vuelve a ejecutar el instalador.`;
   }
   helperBanner.hidden = !problem;
   helperBanner.textContent = problem ?? '';
-  if (missing) {
+  if (missing || (outdated && problem?.startsWith('Tu ayudante'))) {
     // Quien instala desde el catálogo no tiene la carpeta del proyecto: se le lleva a ella.
     const link = el('a', undefined, 'Abrir la página del proyecto');
     link.href = PROJECT_URL;
@@ -396,7 +459,7 @@ function renderHelper(): void {
     helperBanner.append(' ', link);
   }
   helperBanner.title = helper?.error ?? '';
-  helperBanner.dataset.state = helper?.available ? 'ok' : 'missing';
+  helperBanner.dataset.state = missing ? 'missing' : outdated ? 'outdated' : 'ok';
 }
 
 // --- Descargas ---------------------------------------------------------------
@@ -421,7 +484,7 @@ function jobStatusText(job: DownloadJob): string {
       return parts.join(' · ');
     }
     case 'processing':
-      return 'Uniendo vídeo y audio…';
+      return processingText(job);
     case 'done':
       return `Guardado${job.size ? ` · ${formatSize(job.size)}` : ''}`;
     case 'cancelled':
@@ -557,16 +620,22 @@ copyButton.addEventListener('click', async () => {
 });
 
 async function main(): Promise<void> {
-  enabled = (await readSettings().catch(() => ({ enabled: true }))).enabled;
-  watchSettings((settings) => {
-    if (settings.enabled === enabled) return;
-    enabled = settings.enabled;
-    if (!enabled) {
+  settings = await readSettings().catch(() => DEFAULT_SETTINGS);
+  enabled = settings.enabled;
+  os = await browser.runtime
+    .getPlatformInfo()
+    .then((info) => osFromPlatform(info.os))
+    .catch((): Os => 'other');
+  watchSettings((next) => {
+    const powerChanged = next.enabled !== enabled;
+    settings = next;
+    enabled = next.enabled;
+    if (powerChanged && !enabled) {
       state = emptyTab(tabUrl);
       page = undefined;
     }
     render();
-    if (enabled) void inspectPage();
+    if (powerChanged && enabled) void inspectPage();
   });
 
   watchJobs(renderJobs);

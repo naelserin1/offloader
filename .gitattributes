@@ -1,0 +1,7 @@
+# Los finales de línea importan en los scripts: un .bat con LF puede fallar en
+# Windows y un .sh con CRLF no arranca en Linux ni en macOS.
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.bat text eol=crlf
+*.png binary

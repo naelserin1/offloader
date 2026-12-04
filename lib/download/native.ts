@@ -34,6 +34,8 @@ export class NativeLink {
         const status: HelperStatus = {
           available: true,
           version: message.version,
+          platform: message.platform,
+          features: Array.isArray(message.features) ? message.features.filter((f) => typeof f === 'string') : [],
           ytDlp: message.ytDlp,
           ffmpeg: message.ffmpeg,
           crypto: message.crypto,
@@ -41,6 +43,7 @@ export class NativeLink {
           cookiesInMemory: message.cookiesInMemory,
           jsRuntime: message.jsRuntime,
           outDir: message.outDir,
+          ...(typeof message.problem === 'string' && message.problem ? { problem: message.problem } : {}),
         };
         for (const resolve of this.pings.splice(0)) resolve(status);
         return;

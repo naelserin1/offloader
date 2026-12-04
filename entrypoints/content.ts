@@ -87,6 +87,8 @@ export default defineContentScript({
 
     /** Encendido: observa la página. Apagado: no mira nada ni manda nada. */
     let active = false;
+    /** Alt + doble clic activado en las opciones. */
+    let gesture = true;
 
     function schedule(): void {
       if (active && timer === undefined) timer = setTimeout(scan, SCAN_DELAY_MS);
@@ -168,7 +170,7 @@ export default defineContentScript({
     const onDoubleClick = (event: MouseEvent): void => {
       // Sin Alt no se toca nada: el doble clic normal sigue siendo pantalla completa.
       // `isTrusted` descarta los clics que la propia página fabrique con dispatchEvent.
-      if (!active || !event.altKey || !event.isTrusted || event.button !== 0) return;
+      if (!active || !gesture || !event.altKey || !event.isTrusted || event.button !== 0) return;
       const video = videoAt(event);
       if (!video) return;
 
@@ -203,11 +205,13 @@ export default defineContentScript({
 
     // Si no se pueden leer los ajustes se observa igualmente: quien decide de
     // verdad es el background, que apagado descarta todo lo que le llegue.
-    readSettings().then(
-      (settings) => (settings.enabled ? start() : stop()),
-      () => start(),
-    );
-    const unwatch = watchSettings((settings) => (settings.enabled ? start() : stop()));
+    const apply = (settings: { enabled: boolean; gesture: boolean }): void => {
+      gesture = settings.gesture;
+      if (settings.enabled) start();
+      else stop();
+    };
+    readSettings().then(apply, () => start());
+    const unwatch = watchSettings(apply);
 
     ctx.onInvalidated(() => {
       stop();

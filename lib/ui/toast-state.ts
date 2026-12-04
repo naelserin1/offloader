@@ -1,11 +1,10 @@
 import type { QuickPick } from '../download/router';
-import { formatSpeed } from '../format';
+import { baseName, formatSpeed } from '../format';
 import type { DownloadJob, ToastState } from '../types';
 
-/** Nombre del archivo sin la carpeta: la ruta completa no se enseña dentro de la página. */
-function fileName(path: string | undefined): string {
-  if (!path) return '';
-  return path.slice(path.lastIndexOf('/') + 1);
+/** Qué se está haciendo cuando la descarga ya bajó y falta dejar el archivo listo. */
+export function processingText(job: Pick<DownloadJob, 'mode'>): string {
+  return job.mode === 'audio' ? 'Preparando el audio…' : 'Uniendo vídeo y audio…';
 }
 
 /** Aviso de la página para una descarga lanzada con el gesto. */
@@ -21,9 +20,10 @@ export function toastForJob(job: DownloadJob): ToastState {
       return { ...base, state: 'downloading', text: parts.join(' · '), ...(percent === undefined ? {} : { percent }) };
     }
     case 'processing':
-      return { ...base, state: 'processing', text: 'Uniendo vídeo y audio…', percent: 100 };
+      return { ...base, state: 'processing', text: processingText(job), percent: 100 };
     case 'done':
-      return { ...base, state: 'done', text: `Guardado: ${fileName(job.path) || job.name}` };
+      // Solo el nombre: la ruta de la carpeta personal no se enseña dentro de una página ajena.
+      return { ...base, state: 'done', text: `Guardado: ${baseName(job.path) || job.name}` };
     case 'cancelled':
       return { ...base, state: 'cancelled', text: 'Descarga cancelada' };
     case 'error':

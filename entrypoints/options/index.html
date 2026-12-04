@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Opciones de Offloader</title>
+    <meta name="manifest.open_in_tab" content="true" />
+  </head>
+  <body class="options">
+    <header class="top">
+      <div class="brand">
+        <svg class="mark" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M7.300 8.200a7 7 0 1 0 9.400 0" />
+          <path d="M12 3.500v9" />
+          <path d="M8.700 9.700l3.300 3.300 3.300-3.300" />
+        </svg>
+        <span class="wordmark">Offloader</span>
+        <span class="section-name">Opciones</span>
+      </div>
+      <span id="saved" class="saved" role="status" hidden>Guardado</span>
+    </header>
+
+    <main class="sheet">
+      <section>
+        <h2>Descargas</h2>
+        <div class="row">
+          <div class="what">
+            <strong>Qué se guarda</strong>
+            <span>Lo que sale marcado en la lista y lo que baja el atajo.</span>
+          </div>
+          <div class="qualities" id="mode" role="group" aria-label="Qué se guarda"></div>
+        </div>
+        <div class="row">
+          <div class="what">
+            <strong>Calidad máxima del vídeo</strong>
+            <span>Se baja la mejor que no pase de aquí. En la lista puedes cambiarla para cada vídeo.</span>
+          </div>
+          <div class="qualities" id="quality" role="group" aria-label="Calidad máxima"></div>
+        </div>
+        <div class="row">
+          <div class="what">
+            <strong>Formato del vídeo</strong>
+            <span>MP4 se reproduce en casi todo. MKV admite cualquier códec.</span>
+          </div>
+          <div class="qualities" id="container" role="group" aria-label="Formato del vídeo"></div>
+        </div>
+        <div class="row">
+          <div class="what">
+            <strong>Formato del audio</strong>
+            <span>Para «solo audio». M4A no recodifica cuando el vídeo ya trae AAC: es lo más rápido.</span>
+          </div>
+          <div class="qualities" id="audio" role="group" aria-label="Formato del audio"></div>
+        </div>
+        <div class="row">
+          <label class="what" for="subtitles">
+            <strong>Subtítulos</strong>
+            <span>Idiomas que se incrustan en el vídeo si el sitio los ofrece, separados por comas. Vacío: ninguno.</span>
+          </label>
+          <input id="subtitles" type="text" spellcheck="false" autocomplete="off" placeholder="es, en" />
+        </div>
+        <p id="outdated" class="notice warn" hidden></p>
+      </section>
+
+      <section>
+        <h2>Atajo</h2>
+        <label class="row check">
+          <div class="what">
+            <strong><kbd id="gesture-key">Alt</kbd> + doble clic sobre un vídeo</strong>
+            <span>Lo descarga sin abrir Offloader, con lo elegido arriba. El doble clic normal no se toca.</span>
+          </div>
+          <input id="gesture" type="checkbox" />
+        </label>
+      </section>
+
+      <section>
+        <h2>Ayudante local</h2>
+        <dl id="helper" class="facts"></dl>
+        <p id="folder-note" class="hint"></p>
+      </section>
+    </main>
+
+    <footer class="sheet-foot">
+      <span id="version"></span>
+      <a id="project" target="_blank" rel="noopener noreferrer">Página del proyecto</a>
+    </footer>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

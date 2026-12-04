@@ -67,6 +67,12 @@ export function shortName(url: string): string {
   }
 }
 
+/** Nombre de un archivo sin su carpeta, venga la ruta de Linux, de macOS o de Windows. */
+export function baseName(path: string | undefined): string {
+  if (!path) return '';
+  return path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1);
+}
+
 export function hostOf(url: string): string {
   try {
     return new URL(url).host;

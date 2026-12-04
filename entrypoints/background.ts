@@ -26,8 +26,9 @@ import { readJobs, updateJobs } from '@/lib/download/jobs-store';
 import { NativeLink } from '@/lib/download/native';
 import { pickQuick } from '@/lib/download/router';
 import { cleanName, proposeName } from '@/lib/filename';
+import { hostOptions } from '@/lib/download/options';
 import { defaultSession } from '@/lib/download/session';
-import { CRYPTO_HINT, HELPER_MISSING_HINT } from '@/lib/hints';
+import { cryptoHint, helperMissingHint, osFromPlatform } from '@/lib/hints';
 import { inspectPolicy } from '@/lib/security/origin';
 import { toastForJob, toastForPick } from '@/lib/ui/toast-state';
 import type {
@@ -35,8 +36,10 @@ import type {
   Candidate,
   ContentMessage,
   DownloadJob,
+  DownloadMode,
   DrmSystem,
   FrameReport,
+  Os,
   PopupRequest,
   PopupResponse,
   RequestHeaders,
@@ -439,6 +442,12 @@ export default defineBackground(() => {
 
   const refuse = (error: string): PopupResponse => ({ ok: false, error });
 
+  /** Sistema del navegador: de él depende cómo se instala lo que falte. */
+  const platformOs: Promise<Os> = browser.runtime
+    .getPlatformInfo()
+    .then((info) => osFromPlatform(info.os))
+    .catch((): Os => 'other');
+
   /** Lo que hace falta para lanzar una descarga, venga de un candidato o de la URL de la pestaña. */
   interface Launch {
     tabId: number;
@@ -446,6 +455,8 @@ export default defineBackground(() => {
     kind: DownloadJob['kind'];
     name: unknown;
     maxHeight: unknown;
+    /** Vídeo entero o solo el audio. */
+    mode: DownloadMode;
     /** Mandar al ayudante las cookies del usuario para esta descarga. */
     withSession: boolean;
     referer: string | undefined;
@@ -461,11 +472,22 @@ export default defineBackground(() => {
     const helper = await link.status();
     if (!helper.available) {
       link.releaseWhenIdle(hasActiveJobs);
-      return refuse(`Falta el ayudante local (${helper.error ?? 'no responde'}). ${HELPER_MISSING_HINT}`);
+      return refuse(`Falta el ayudante local (${helper.error ?? 'no responde'}). ${helperMissingHint(await platformOs)}`);
     }
     if (job.encrypted && helper.crypto === false) {
       link.releaseWhenIdle(hasActiveJobs);
-      return refuse(CRYPTO_HINT);
+      return refuse(cryptoHint(helper.platform ?? (await platformOs)));
+    }
+    // Formato de audio, contenedor y subtítulos salen de los ajustes; solo se pide
+    // lo que este ayudante dice que sabe hacer.
+    const resolved = hostOptions(
+      { mode: job.mode, ...(typeof job.maxHeight === 'number' ? { maxHeight: job.maxHeight } : {}) },
+      await readSettings(),
+      helper,
+    );
+    if (!resolved.ok) {
+      link.releaseWhenIdle(hasActiveJobs);
+      return refuse(resolved.error);
     }
 
     const tab = await browser.tabs.get(job.tabId).catch(() => null);
@@ -484,6 +506,7 @@ export default defineBackground(() => {
       startedAt: Date.now(),
       ...(job.viaGesture ? { viaGesture: true } : {}),
       ...(job.candidateId ? { candidateId: job.candidateId } : {}),
+      ...(job.mode === 'audio' ? { mode: 'audio' as const } : {}),
     };
     await updateJobs((jobs) => addJob(jobs, entry));
     if (entry.viaGesture) notify(entry.tabId, toastForJob(entry));
@@ -492,7 +515,7 @@ export default defineBackground(() => {
       id: entry.id,
       url: job.url,
       name,
-      ...(typeof job.maxHeight === 'number' ? { maxHeight: Math.round(job.maxHeight) } : {}),
+      ...resolved.options,
       headers: { referer: job.referer, origin: job.origin, userAgent: navigator.userAgent },
       cookies,
     });
@@ -515,6 +538,7 @@ export default defineBackground(() => {
       kind: candidate.kind,
       name: request.name,
       maxHeight: request.maxHeight,
+      mode: request.mode === 'audio' ? 'audio' : 'video',
       withSession: typeof request.useSession === 'boolean' ? request.useSession : defaultSession(candidate),
       // La página no se manda a sí misma como procedencia; un iframe sí lleva la página que lo incrusta.
       referer: candidate.kind === 'page' ? undefined : (candidate.headers?.referer ?? (state.pageUrl || undefined)),
@@ -533,12 +557,15 @@ export default defineBackground(() => {
     const tab = await browser.tabs.get(request.tabId).catch(() => null);
     const url = tab?.url;
     if (!url || !/^https?:\/\//i.test(url)) return refuse('Esta página no tiene una dirección que se pueda descargar.');
+    // Aquí no hay teclas de calidad: valen las de las opciones.
+    const settings = await readSettings();
     return launch({
       tabId: request.tabId,
       url,
       kind: 'page',
       name: request.name,
-      maxHeight: request.maxHeight,
+      maxHeight: request.maxHeight ?? settings.maxHeight ?? undefined,
+      mode: request.mode === 'audio' || request.mode === 'video' ? request.mode : settings.mode,
       withSession: request.useSession === true,
       referer: undefined,
       origin: undefined,
@@ -562,6 +589,10 @@ export default defineBackground(() => {
    * fue: qué se baja sale de los candidatos ya vistos en esa pestaña.
    */
   async function handleGesture(tabId: number, frameId: number, frameUrl: string | undefined, raw: Record<string, unknown>): Promise<void> {
+    // El gesto se puede desactivar en las opciones. El content script ya no lo
+    // manda, pero quien decide es el background.
+    const settings = await readSettings();
+    if (!settings.gesture) return;
     const state = await readTab(tabId);
     const pick = pickQuick(state, {
       frameId,
@@ -588,7 +619,9 @@ export default defineBackground(() => {
       url: candidate.url,
       kind: candidate.kind,
       name: await nameForTab(tabId),
-      maxHeight: undefined,
+      // Sin popup no hay nada que elegir: calidad y modo son los de las opciones.
+      maxHeight: settings.maxHeight ?? undefined,
+      mode: settings.mode,
       withSession: defaultSession(candidate),
       referer: candidate.kind === 'page' ? undefined : (candidate.headers?.referer ?? (state.pageUrl || undefined)),
       origin: candidate.headers?.origin,

@@ -7,7 +7,7 @@
 //   npm run test:integration                    detección y descargas, los dos navegadores
 //   node test/integration/download.mjs firefox  solo descargas en uno (necesita "npm run build")
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +20,10 @@ if (!existsSync(fixture)) {
   process.exit(2);
 }
 const INSTALL = fileURLToPath(new URL('../../host/install.sh', import.meta.url));
+const ROOT = fileURLToPath(new URL('../..', import.meta.url));
+// El ayudante tal como se publicó en la 0.1.0. Quien instaló aquel y recibe la
+// extensión nueva tiene que poder seguir descargando: se prueba con el de verdad.
+const OLD_HELPER = 'd895bf8:host/offloader_host.py';
 
 const requested = process.argv.slice(2);
 const unknown = requested.filter((name) => !(name in LAUNCHERS));
@@ -32,7 +36,7 @@ const shots = process.env.SCREENSHOT_DIR;
 const API = '(globalThis.browser ?? globalThis.chrome)';
 
 /** Carpeta personal falsa: ahí van el registro del ayudante, su configuración y los vídeos. */
-function fakeHome(installHelper) {
+function fakeHome(installHelper, { oldHelper = false } = {}) {
   const home = mkdtempSync(join(process.env.OFFLOADER_TEST_TMP ?? tmpdir(), 'offloader-home-'));
   // Carpeta privada del ayudante solo para esta prueba: así lo que se comprueba
   // es lo que deja ESTA prueba, no una descarga real que esté en marcha.
@@ -55,6 +59,9 @@ function fakeHome(installHelper) {
           ? ['--firefox-dir', join(home, '.mozilla/native-messaging-hosts')]
           : ['--chromium-dir', join(profile, 'NativeMessagingHosts')];
       execFileSync(INSTALL, target, { env: { ...process.env, ...env }, stdio: 'pipe' });
+      // El instalador copia el ayudante a la carpeta de datos; para el caso
+      // "ayudante antiguo" se cambia esa copia por la de la versión publicada.
+      if (oldHelper) writeFileSync(join(home, '.local/share/offloader/offloader_host.py'), oldHelper);
     }
     return env;
   };
@@ -124,6 +131,13 @@ async function runDownloads(browser, site, home, requests) {
   check('encuentra ffmpeg', status.helper?.ffmpeg === true, status.helper);
   check('guarda en la carpeta configurada', status.helper?.outDir === home.outDir, status.helper?.outDir);
   check('yt-dlp y ffmpeg corren aislados (sandbox)', status.helper?.sandbox === true, status.helper);
+  check(
+    'dice su versión, su sistema y lo que sabe hacer',
+    status.helper?.version === '0.2.0' &&
+      status.helper.platform === 'linux' &&
+      ['audio', 'container', 'subtitles'].every((feature) => status.helper.features?.includes(feature)),
+    status.helper,
+  );
 
   // ---------------------------------------------------------------------------
   section('Descarga de HLS, DASH y MP4 a la vez');
@@ -181,6 +195,71 @@ async function runDownloads(browser, site, home, requests) {
     second.status === 'done' && existsSync(join(home.outDir, 'Clase MP4 directo 1 (2).mp4')),
     second,
   );
+
+  // ---------------------------------------------------------------------------
+  section('Solo audio');
+  const audioAsk = await ask('hls', 'Clase en audio', { mode: 'audio' });
+  const audioJob = audioAsk.ok ? await finished(audioAsk.jobId, 'la descarga de solo audio') : audioAsk;
+  const audioFile = join(home.outDir, 'Clase en audio.mp3');
+  check('la descarga de solo audio termina y queda apuntada como audio', audioJob.status === 'done' && audioJob.mode === 'audio' && audioJob.path === audioFile, audioJob);
+  if (existsSync(audioFile)) {
+    const p = probe(audioFile);
+    check('HLS: queda un MP3 con el sonido entero y sin imagen', p.audio && !p.video && Math.abs(p.duration - 6) < 0.6, p);
+  } else {
+    check('HLS: el MP3 existe', false, readdirSync(home.outDir));
+  }
+
+  // La tecla "Audio" de una fila del popup, sobre el DASH (que trae el sonido aparte).
+  const audioPopup = await browser.open(browser.extensionUrl(`popup.html?tab=${index.tabId}`));
+  const dashRow = `document.querySelector('.candidate[data-kind="dash"]')`;
+  await poll(
+    () => audioPopup.evaluate(`(() => { const b = ${dashRow}?.querySelector('button.download'); return Boolean(b) && !b.disabled; })()`),
+    'la fila del DASH con el botón activo',
+  );
+  const picked = await audioPopup.evaluate(`(() => {
+    const row = ${dashRow};
+    const before = row.querySelector('button.download').textContent;
+    row.querySelector('.quality[data-choice="audio"]').click();
+    return {
+      before,
+      after: row.querySelector('button.download').textContent,
+      pressed: [...row.querySelectorAll('.quality[aria-pressed="true"]')].map((key) => key.textContent),
+      others: [...document.querySelectorAll('.candidate:not([data-kind="dash"]) button.download')].map((b) => b.textContent),
+    };
+  })()`);
+  check(
+    'al marcar "Audio" en una fila, su botón pasa a "Descargar audio" y las demás no cambian',
+    picked.before === 'Descargar' && picked.after === 'Descargar audio' && picked.pressed.join() === 'Audio' && picked.others.every((t) => t === 'Descargar'),
+    picked,
+  );
+  if (shots) await audioPopup.screenshot(join(shots, `popup-audio-${browser.name}.png`));
+  await audioPopup.evaluate(
+    `(() => { document.querySelector('#name').value = 'Audio desde el popup'; ${dashRow}.querySelector('button.download').click(); return true; })()`,
+  );
+  const jobRow = (page, name, what) =>
+    poll(
+      async () => {
+        const found = await page.evaluate(`(() => {
+          const r = [...document.querySelectorAll('#job-list .job')].find((row) => row.querySelector('.name')?.textContent === ${JSON.stringify(name)});
+          return r ? { status: r.dataset.status, text: r.innerText, tab: document.body.dataset.tab } : null;
+        })()`);
+        return found && ['done', 'error', 'cancelled'].includes(found.status) ? found : null;
+      },
+      what,
+      { timeout: 60000, interval: 250 },
+    ).catch((err) => ({ error: err.message }));
+  const audioRow = await jobRow(audioPopup, 'Audio desde el popup', 'la descarga de audio lanzada desde el popup');
+  const popupAudioFile = join(home.outDir, 'Audio desde el popup.mp3');
+  check('la descarga de audio del popup termina bien', audioRow.status === 'done' && audioRow.text.includes('Guardado'), audioRow);
+  if (existsSync(popupAudioFile)) {
+    const p = probe(popupAudioFile);
+    check('DASH: queda un MP3 con el sonido entero y sin imagen', p.audio && !p.video && Math.abs(p.duration - 6) < 0.6, p);
+  } else {
+    check('DASH: el MP3 existe', false, readdirSync(home.outDir));
+  }
+  const strays = readdirSync(home.outDir).filter((file) => !/\.(mp4|mp3)$/.test(file));
+  check('no quedan restos (trozos, temporales) en la carpeta de destino', strays.length === 0, strays);
+  await audioPopup.close();
   await indexPage.close();
 
   // ---------------------------------------------------------------------------
@@ -520,6 +599,170 @@ async function runDownloads(browser, site, home, requests) {
   await offTab.close();
 
   // ---------------------------------------------------------------------------
+  section('Página de opciones');
+  const options = await browser.open(browser.extensionUrl('options.html'));
+  const stored = () => control.evaluate(`${API}.storage.local.get('settings').then((s) => s.settings ?? null)`);
+  const pressedIn = (page, group) =>
+    page.evaluate(`[...document.querySelectorAll(${JSON.stringify(`${group} .quality[aria-pressed="true"]`)})].map((key) => key.textContent).join()`);
+  const optionsView = async () => ({
+    mode: await pressedIn(options, '#mode'),
+    quality: await pressedIn(options, '#quality'),
+    container: await pressedIn(options, '#container'),
+    audio: await pressedIn(options, '#audio'),
+    subtitles: await options.evaluate('document.querySelector("#subtitles").value'),
+    gesture: await options.evaluate('document.querySelector("#gesture").checked'),
+  });
+  const press = (group, label) =>
+    options.evaluate(`(() => {
+      const key = [...document.querySelectorAll(${JSON.stringify(`${group} .quality`)})].find((b) => b.textContent === ${JSON.stringify(label)});
+      key.click();
+      return true;
+    })()`);
+  const savedAs = (what, ready) =>
+    poll(async () => {
+      const settings = await stored();
+      return settings && ready(settings) ? settings : null;
+    }, what).catch((err) => ({ error: err.message }));
+
+  await poll(() => options.evaluate('document.querySelectorAll("#helper dd").length >= 5'), 'el estado del ayudante en las opciones');
+  const initial = await optionsView();
+  check(
+    'arranca con los valores de siempre: vídeo, la mejor calidad, MP4, MP3 y el atajo activo',
+    initial.mode === 'Vídeo' && initial.quality === 'La mejor' && initial.container === 'MP4' && initial.audio === 'MP3' && initial.subtitles === '' && initial.gesture === true,
+    initial,
+  );
+  const helperFacts = await options.evaluate('document.querySelector("#helper").textContent + " " + document.querySelector("#folder-note").textContent');
+  check(
+    'dice cómo está el ayudante, dónde guarda y dónde se cambia',
+    helperFacts.includes('Instalado, versión 0.2.0 (Linux)') && helperFacts.includes(home.outDir) && helperFacts.includes('~/.config/offloader/config.json'),
+    helperFacts,
+  );
+  check('no avisa de ayudante antiguo', (await options.evaluate('document.querySelector("#outdated").hidden')) === true);
+
+  // Escribir idiomas y pulsar acto seguido una tecla son dos guardados casi a la vez: no se pueden pisar.
+  await options.evaluate(`(() => {
+    const box = document.querySelector('#subtitles');
+    box.value = 'es, EN, all, --exec';
+    box.dispatchEvent(new Event('change'));
+    [...document.querySelectorAll('#container .quality')].find((b) => b.textContent === 'MKV').click();
+    [...document.querySelectorAll('#quality .quality')].find((b) => b.textContent === '360p').click();
+    return true;
+  })()`);
+  const videoSettings = await savedAs('que se guarden MKV, 360p y los idiomas', (s) => s.container === 'mkv' && s.maxHeight === 360 && s.subtitles.length > 0);
+  check(
+    'tres cambios seguidos se guardan los tres, y los idiomas se limpian',
+    videoSettings.container === 'mkv' && videoSettings.maxHeight === 360 && videoSettings.subtitles?.join() === 'es,en' && videoSettings.enabled === true,
+    videoSettings,
+  );
+  const shown = await optionsView();
+  check('la página enseña lo guardado', shown.container === 'MKV' && shown.quality === '360p' && shown.subtitles === 'es, en', shown);
+
+  const optionsTabUrl = `${site}/index.html?opciones=1`;
+  const optionsTab = await browser.open(optionsTabUrl);
+  const optionsInfo = await candidates(optionsTabUrl, 'los vídeos con las opciones cambiadas', (s) => byKind(s, 'hls')?.manifest && byKind(s, 'direct'));
+  const hlsRow = `document.querySelector('.candidate[data-kind="hls"]')`;
+  const rowView = (page) =>
+    poll(
+      () =>
+        page.evaluate(`(() => {
+          const row = ${hlsRow};
+          const button = row?.querySelector('button.download');
+          if (!button || button.disabled) return null;
+          return {
+            pressed: [...row.querySelectorAll('.quality[aria-pressed="true"]')].map((key) => key.textContent).join(),
+            button: button.textContent,
+            tip: document.querySelector('#gesture-tip').hidden,
+          };
+        })()`),
+      'la fila del HLS en el popup',
+    );
+  let optionsPopup = await browser.open(browser.extensionUrl(`popup.html?tab=${optionsInfo.tabId}`));
+  const capped = await rowView(optionsPopup);
+  check('el popup marca de entrada la calidad máxima elegida en las opciones', capped.pressed === '360p' && capped.button === 'Descargar', capped);
+  await optionsPopup.close();
+
+  // Sin decir nada en la petición: contenedor y subtítulos salen de las opciones.
+  const mkvAsk = await send({ type: 'download', tabId: optionsInfo.tabId, candidateId: byKind(optionsInfo.state, 'hls').id, name: 'Clase en MKV' });
+  const mkvJob = mkvAsk.ok ? await finished(mkvAsk.jobId, 'la descarga en MKV') : mkvAsk;
+  const mkvFile = join(home.outDir, 'Clase en MKV.mkv');
+  check('con MKV elegido, el vídeo se guarda como .mkv', mkvJob.status === 'done' && mkvJob.path === mkvFile, mkvJob);
+  if (existsSync(mkvFile)) {
+    const p = probe(mkvFile);
+    check('y está entero, aunque se pidieran subtítulos que el sitio no tiene', p.video && p.audio && p.height === 360 && Math.abs(p.duration - 6) < 0.6, p);
+  } else {
+    check('el archivo .mkv existe', false, readdirSync(home.outDir));
+  }
+
+  await press('#mode', 'Solo audio');
+  await press('#audio', 'M4A');
+  const audioSettings = await savedAs('que se guarde solo audio en M4A', (s) => s.mode === 'audio' && s.audioFormat === 'm4a');
+  check('solo audio en M4A queda guardado sin perder lo anterior', audioSettings.mode === 'audio' && audioSettings.audioFormat === 'm4a' && audioSettings.container === 'mkv', audioSettings);
+  if (shots) await options.screenshot(join(shots, `options-${browser.name}.png`));
+
+  optionsPopup = await browser.open(browser.extensionUrl(`popup.html?tab=${optionsInfo.tabId}`));
+  const audioDefault = await rowView(optionsPopup);
+  check('con "solo audio" por defecto, el popup marca "Audio" y el botón lo dice', audioDefault.pressed === 'Audio' && audioDefault.button === 'Descargar audio', audioDefault);
+  check('el popup recuerda el atajo mientras está activo', audioDefault.tip === false, audioDefault);
+  if (shots) await optionsPopup.screenshot(join(shots, `popup-audio-default-${browser.name}.png`));
+  await optionsPopup.close();
+  await optionsTab.close();
+
+  // El atajo baja lo que digan las opciones: aquí, solo el audio y en M4A.
+  const audioGestureUrl = `${site}/gesture.html?audio=1`;
+  const audioGestureTab = await browser.open(audioGestureUrl);
+  const audioGesture = await candidates(audioGestureUrl, 'el vídeo para el atajo con audio', (s) => byKind(s, 'direct'));
+  const audioVideo = await audioGestureTab.evaluate(centerOf('#directo'));
+  await audioGestureTab.doubleClick(audioVideo.x, audioVideo.y, { alt: true });
+  const audioLaunched = await poll(async () => (await gestureJobsOf(audioGesture.tabId))[0] ?? null, 'la descarga de audio lanzada por el atajo').catch((err) => ({ error: err.message }));
+  const audioGestureDone = audioLaunched.id ? await finished(audioLaunched.id, 'la descarga de audio del atajo') : audioLaunched;
+  check(
+    'con "solo audio" en las opciones, Alt + doble clic guarda el audio en M4A',
+    audioGestureDone.status === 'done' && audioGestureDone.mode === 'audio' && /\.m4a$/.test(audioGestureDone.path ?? ''),
+    audioGestureDone,
+  );
+  if (audioGestureDone.path && existsSync(audioGestureDone.path)) {
+    const p = probe(audioGestureDone.path);
+    check('y el archivo es solo sonido', p.audio && !p.video && Math.abs(p.duration - 6) < 0.6, p);
+  } else {
+    check('el archivo de audio del atajo existe', false, readdirSync(home.outDir));
+  }
+  const audioToast = await poll(async () => (await toastState(audioGestureTab)) === 'done', 'el aviso de audio guardado').catch(() => false);
+  check('el aviso de la página dice que se guardó', audioToast === true, await toastState(audioGestureTab));
+  await audioGestureTab.close();
+
+  // Atajo desactivado: el doble clic con Alt vuelve a ser cosa de la página.
+  await options.evaluate('(() => { document.querySelector("#gesture").click(); return true; })()');
+  const gestureOff = await savedAs('que se guarde el atajo desactivado', (s) => s.gesture === false);
+  check('desactivar el atajo se guarda', gestureOff.gesture === false && gestureOff.mode === 'audio', gestureOff);
+  const noGestureUrl = `${site}/gesture.html?sinatajo=1`;
+  const noGestureTab = await browser.open(noGestureUrl);
+  const noGesture = await candidates(noGestureUrl, 'la página con el atajo desactivado', (s) => byKind(s, 'direct'));
+  await settle(600);
+  const noGestureVideo = await noGestureTab.evaluate(centerOf('#directo'));
+  await noGestureTab.doubleClick(noGestureVideo.x, noGestureVideo.y, { alt: true });
+  await settle();
+  const noGestureSeen = await noGestureTab.evaluate('window.dobles');
+  check(
+    'con el atajo desactivado, Alt + doble clic no descarga y llega intacto a la página',
+    (await gestureJobsOf(noGesture.tabId)).length === 0 && noGestureSeen.length === 1 && noGestureSeen[0].alt === true && noGestureSeen[0].anulado === false,
+    { jobs: await gestureJobsOf(noGesture.tabId), seen: noGestureSeen },
+  );
+  const quietPopup = await browser.open(browser.extensionUrl(`popup.html?tab=${noGesture.tabId}`));
+  const tipHidden = await poll(() => quietPopup.evaluate('document.querySelector("#gesture-tip").hidden === true'), 'que el popup deje de anunciar el atajo').catch(() => false);
+  check('y el popup deja de anunciarlo', tipHidden === true);
+  await quietPopup.close();
+  await noGestureTab.close();
+
+  // Lo que cambie en otro sitio (aquí, volver a los valores de fábrica) se ve en la página abierta.
+  await control.evaluate(`${API}.storage.local.set({ settings: { enabled: true } }).then(() => true)`);
+  const restored = await poll(async () => {
+    const view = await optionsView();
+    return view.mode === 'Vídeo' && view.gesture === true ? view : null;
+  }, 'que la página de opciones vuelva a los valores de siempre').catch((err) => ({ error: err.message }));
+  check('la página abierta sigue los cambios hechos en otro sitio', restored.container === 'MP4' && restored.quality === 'La mejor' && restored.subtitles === '', restored);
+  await options.close();
+
+  // ---------------------------------------------------------------------------
   section('Peticiones que no deben colar');
   const bogus = await send({ type: 'download', tabId: index.tabId, candidateId: 'hls:https://no.existe/x.m3u8', name: 'x' });
   check('un candidato que no está en la lista se rechaza', bogus.ok === false, bogus);
@@ -567,8 +810,118 @@ async function runWithoutHelper(browser, site) {
   check('el botón Descargar queda desactivado', view.disabled === true, view);
   if (shots) await popup.screenshot(join(shots, `popup-no-helper-${browser.name}.png`));
   await popup.close();
+
+  const options = await browser.open(browser.extensionUrl('options.html'));
+  const facts = await poll(async () => {
+    const text = await options.evaluate('document.querySelector("#helper").textContent');
+    return text.includes('No está instalado') ? text : null;
+  }, 'que las opciones digan que falta el ayudante').catch((err) => err.message);
+  check('las opciones también dicen que falta y cómo instalarlo', facts.includes('No está instalado') && facts.includes('host/install.sh'), facts);
+  await options.evaluate('(() => { [...document.querySelectorAll("#mode .quality")].find((b) => b.textContent === "Solo audio").click(); return true; })()');
+  const kept = await poll(
+    () => control.evaluate(`${API}.storage.local.get('settings').then((s) => (s.settings?.mode === 'audio' ? s.settings : null))`),
+    'que las opciones se guarden sin ayudante',
+  ).catch((err) => ({ error: err.message }));
+  check('y se pueden cambiar igual, para cuando esté', kept.mode === 'audio', kept);
+  if (shots) await options.screenshot(join(shots, `options-no-helper-${browser.name}.png`));
+  await options.close();
   await page.close();
   return summary();
+}
+
+/**
+ * La extensión nueva con el ayudante de la 0.1.0: lo que hacía antes tiene que
+ * seguir funcionando, y lo nuevo se ofrece apagado y explicando por qué, en vez
+ * de pedirlo a un programa que lo ignoraría y bajaría otra cosa.
+ */
+async function runOldHelper(browser, site, home) {
+  const { check, section, summary } = checker();
+  section('Con el ayudante de la versión anterior (0.1.0)');
+  const control = await browser.open(browser.extensionUrl('popup.html'));
+  const send = (request) => control.evaluate(`${API}.runtime.sendMessage(${JSON.stringify(request)})`);
+  const status = await send({ type: 'helper-status' });
+  check(
+    'responde como siempre: versión 0.1.0, sin anunciar funciones nuevas',
+    status.ok && status.helper.available === true && status.helper.version === '0.1.0' && (status.helper.features ?? []).length === 0,
+    status,
+  );
+
+  // Con las opciones nuevas cambiadas: a este ayudante no se le pueden mandar.
+  await control.evaluate(`${API}.storage.local.set({ settings: { container: 'mkv', subtitles: ['es'] } }).then(() => true)`);
+
+  const indexUrl = `${site}/index.html?antiguo=1`;
+  const page = await browser.open(indexUrl);
+  const info = await poll(async () => {
+    const found = await control.evaluate(`(async () => {
+      const api = ${API};
+      const tab = (await api.tabs.query({})).find((t) => (t.url ?? '').startsWith(${JSON.stringify(indexUrl)}));
+      if (!tab) return null;
+      const state = (await api.storage.session.get('tab:' + tab.id))['tab:' + tab.id];
+      const hls = state?.candidates.find((c) => c.kind === 'hls' && c.manifest);
+      return hls ? { tabId: tab.id, candidateId: hls.id } : null;
+    })()`);
+    return found;
+  }, 'el HLS con el ayudante antiguo');
+
+  const started = await send({ type: 'download', tabId: info.tabId, candidateId: info.candidateId, name: 'Con ayudante antiguo', maxHeight: 180 });
+  const job = started.ok
+    ? await poll(
+        async () => {
+          const all = await control.evaluate(`${API}.storage.session.get('downloads').then((s) => s.downloads ?? [])`);
+          const mine = all.find((j) => j.id === started.jobId);
+          return mine && ['done', 'error', 'cancelled'].includes(mine.status) ? mine : null;
+        },
+        'la descarga con el ayudante antiguo',
+        { timeout: 60000, interval: 250 },
+      ).catch((err) => ({ error: err.message }))
+    : started;
+  const file = join(home.outDir, 'Con ayudante antiguo.mp4');
+  check('descargar vídeo sigue funcionando, en MP4 como entonces', job.status === 'done' && job.path === file, job);
+  if (existsSync(file)) {
+    const p = probe(file);
+    check('con la calidad pedida y el vídeo entero', p.video && p.audio && p.height === 180 && Math.abs(p.duration - 6) < 0.6, p);
+  } else {
+    check('el archivo existe', false, existsSync(home.outDir) ? readdirSync(home.outDir) : 'sin carpeta');
+  }
+
+  const refused = await send({ type: 'download', tabId: info.tabId, candidateId: info.candidateId, name: 'Audio imposible', mode: 'audio' });
+  check('pedir solo audio se rechaza diciendo que hay que actualizar el ayudante', refused.ok === false && refused.error.includes('versión anterior'), refused);
+  check('y no baja el vídeo en su lugar', !readdirSync(home.outDir).some((f) => f.startsWith('Audio imposible')), readdirSync(home.outDir));
+
+  const popup = await browser.open(browser.extensionUrl(`popup.html?tab=${info.tabId}`));
+  const view = await poll(async () => {
+    const found = await popup.evaluate(`(() => {
+      const banner = document.querySelector('#helper');
+      const row = document.querySelector('.candidate[data-kind="hls"]');
+      const audio = row?.querySelector('.quality[data-choice="audio"]');
+      const button = row?.querySelector('button.download');
+      if (!audio || !button || banner.hidden) return null;
+      return { state: banner.dataset.state, banner: banner.textContent, audioDisabled: audio.disabled, why: audio.title, download: button.disabled };
+    })()`);
+    return found;
+  }, 'el aviso de ayudante antiguo en el popup').catch((err) => ({ error: err.message }));
+  check('el popup avisa de que el ayudante es antiguo', view.state === 'outdated' && view.banner?.includes('versión anterior'), view);
+  check('la tecla "Audio" sale apagada y dice por qué', view.audioDisabled === true && view.why?.includes('Actualízalo'), view);
+  check('"Descargar" sigue activo', view.download === false, view);
+  if (shots) await popup.screenshot(join(shots, `popup-old-helper-${browser.name}.png`));
+  await popup.close();
+
+  const options = await browser.open(browser.extensionUrl('options.html'));
+  const note = await poll(async () => {
+    const found = await options.evaluate('(() => { const n = document.querySelector("#outdated"); return n.hidden ? null : n.textContent; })()');
+    return found;
+  }, 'el aviso de ayudante antiguo en las opciones').catch((err) => err.message);
+  check('las opciones dicen qué no funcionará hasta actualizarlo', note.includes('versión anterior') && note.includes('solo audio'), note);
+  await options.close();
+  await page.close();
+  return summary();
+}
+
+let oldHelperSource = null;
+try {
+  oldHelperSource = execFileSync('git', ['show', OLD_HELPER], { cwd: ROOT, stdio: ['ignore', 'pipe', 'ignore'] });
+} catch {
+  // Copia sin historial (un zip de fuentes, un clon superficial): se avisa más abajo.
 }
 
 const { server, url: site, requests } = await startServer(0);
@@ -580,7 +933,14 @@ for (const name of targets) {
     const withHelper = await withBrowser(name, home, (browser) => runDownloads(browser, site, home, requests));
     const bare = fakeHome(false);
     const withoutHelper = await withBrowser(name, bare, (browser) => runWithoutHelper(browser, site));
-    results[name] = withHelper && withoutHelper;
+    let withOldHelper = true;
+    if (oldHelperSource) {
+      const old = fakeHome(true, { oldHelper: oldHelperSource });
+      withOldHelper = await withBrowser(name, old, (browser) => runOldHelper(browser, site, old));
+    } else {
+      console.log('\n  · el ayudante 0.1.0 no está en el historial de git de esta copia: no se prueba la compatibilidad');
+    }
+    results[name] = withHelper && withoutHelper && withOldHelper;
   } catch (err) {
     results[name] = false;
     console.error(`\nFALLO en ${name}: ${err.message}`);

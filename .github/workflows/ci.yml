@@ -1,0 +1,122 @@
+name: Pruebas
+
+# La extensión se compila una vez y vale para todos los sistemas; el ayudante
+# local es lo que cambia de uno a otro. Por eso la extensión se prueba en Linux
+# y el ayudante en Linux, macOS y Windows, con descargas de verdad contra un
+# servidor local.
+
+on:
+  push:
+    branches: [main, multiplataforma]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pruebas-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  extension:
+    name: Extensión (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # 24 es la que usa por defecto la revisión de Mozilla; 26, la de desarrollo.
+        node: ['24', '26']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - name: Tipos
+        run: npm run compile
+      - name: Pruebas unitarias
+        run: npm test
+      - name: Compilar para Firefox y para Chromium
+        run: npm run build
+      - name: Validador de Mozilla
+        run: npx web-ext lint -s .output/firefox-mv3 --no-config-discovery
+      - name: El paquete no lleva rutas de la máquina
+        run: |
+          if grep -rn "$GITHUB_WORKSPACE\|/home/runner" .output/firefox-mv3 .output/chrome-mv3; then
+            echo "::error::El build contiene una ruta absoluta de la máquina"
+            exit 1
+          fi
+
+  helper:
+    name: Ayudante (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ['3.13']
+    env:
+      PYTHONUTF8: '1'
+      OFFLOADER_REQUIRE_E2E: '1'
+      # Solo tiene efecto en Windows: deja probar el registro del usuario del agente.
+      OFFLOADER_TEST_REGISTRY: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: yt-dlp
+        run: python -m pip install --disable-pip-version-check "yt-dlp[default]"
+      - name: ffmpeg y bubblewrap (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg bubblewrap
+          # Los agentes de Ubuntu restringen los espacios de nombres sin privilegios,
+          # que es lo que usa bubblewrap. Se permite aquí para probar el aislamiento
+          # igual que corre en un escritorio.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg --no-progress -y
+      - name: Qué hay instalado
+        shell: bash
+        run: |
+          python --version
+          yt-dlp --version
+          ffmpeg -version | head -n 1
+      - name: Pruebas del ayudante, del instalador y de extremo a extremo
+        run: python -m unittest discover -s host -p "test_*.py" -v
+      - name: El instalador, tal como lo lanza un usuario
+        shell: bash
+        run: |
+          python host/install.py --list
+          python host/install.py --dest "$RUNNER_TEMP/offloader-app" --firefox-dir "$RUNNER_TEMP/ff" --chromium-dir "$RUNNER_TEMP/cr"
+          python host/install.py --uninstall --dest "$RUNNER_TEMP/offloader-app" --firefox-dir "$RUNNER_TEMP/ff" --chromium-dir "$RUNNER_TEMP/cr"
+
+  helper-python-minimo:
+    # macOS trae Python 3.9 de serie: el ayudante y su instalador tienen que
+    # funcionar con él. El yt-dlp actual ya no admite 3.9, así que aquí no hay
+    # descargas: solo las pruebas que no lo necesitan.
+    name: Ayudante (Python 3.9, sin descargas)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.9'
+      - run: python -m unittest host/test_host.py host/test_install.py -v

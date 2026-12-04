@@ -444,7 +444,8 @@ class Platforms(unittest.TestCase):
         os.environ["PATH"] = str(self.home)
         self.assertIsNone(host.which("mi-yt-dlp"))
         with mock.patch.object(host, "extra_bin_dirs", return_value=[str(bin_dir)]):
-            self.assertEqual(host.which("mi-yt-dlp"), str(tool))
+            # normcase: Windows no distingue mayúsculas y devuelve la extensión como venga en PATHEXT (.EXE).
+            self.assertEqual(os.path.normcase(host.which("mi-yt-dlp")), os.path.normcase(str(tool)))
 
     def test_las_cookies_solo_van_a_memoria_en_linux(self):
         os.environ["XDG_RUNTIME_DIR"] = str(self.home)

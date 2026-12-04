@@ -105,18 +105,18 @@ jobs:
           python host/install.py --dest "$RUNNER_TEMP/offloader-app" --firefox-dir "$RUNNER_TEMP/ff" --chromium-dir "$RUNNER_TEMP/cr"
           python host/install.py --uninstall --dest "$RUNNER_TEMP/offloader-app" --firefox-dir "$RUNNER_TEMP/ff" --chromium-dir "$RUNNER_TEMP/cr"
 
-  helper-python-minimo:
-    # macOS trae Python 3.9 de serie: el ayudante y su instalador tienen que
-    # funcionar con él. El yt-dlp actual ya no admite 3.9, así que aquí no hay
-    # descargas: solo las pruebas que no lo necesitan.
-    name: Ayudante (Python 3.9, sin descargas)
-    runs-on: ubuntu-latest
+  helper-python-de-macos:
+    # El Python que trae macOS de serie es antiguo (3.9): el ayudante y su
+    # instalador tienen que funcionar con él, que es con el que los ejecutará
+    # quien no haya instalado otro. Aquí no hay descargas: solo las pruebas que
+    # no necesitan yt-dlp.
+    name: Ayudante (Python de serie de macOS, sin descargas)
+    runs-on: macos-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.9'
-      - run: python -m unittest host/test_host.py host/test_install.py -v
+      - name: Qué Python es
+        run: /usr/bin/python3 --version
+      - run: /usr/bin/python3 -m unittest host/test_host.py host/test_install.py -v

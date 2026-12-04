@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -252,7 +252,8 @@ class Pieces(unittest.TestCase):
 
     def test_lanzador_posix_con_rutas_dificiles(self):
         with as_platform("linux"):
-            text = installer.launcher_text("/opt/mi python/bin/python3", Path("/home/ana o'neil/$HOME/offloader_host.py"))
+            # PurePosixPath: la ruta es de Linux aunque la prueba corra en Windows.
+            text = installer.launcher_text("/opt/mi python/bin/python3", PurePosixPath("/home/ana o'neil/$HOME/offloader_host.py"))
         lines = text.splitlines()
         self.assertEqual(lines[0], "#!/bin/sh")
         self.assertEqual(

@@ -13,6 +13,8 @@ export function toastForJob(job: DownloadJob): ToastState {
   switch (job.status) {
     case 'starting':
       return { ...base, state: 'starting', text: 'Preparando la descarga…' };
+    case 'queued':
+      return { ...base, state: 'starting', text: 'En cola: empieza cuando acabe otra descarga.' };
     case 'downloading': {
       const percent = job.percent === undefined ? undefined : Math.floor(job.percent);
       const parts = [percent === undefined ? 'Descargando' : `Descargando · ${percent} %`];

@@ -1,6 +1,6 @@
 {
   "name": "offloader",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Descarga el vídeo que estás viendo, o solo su audio, para tenerlo offline.",
   "license": "MIT",

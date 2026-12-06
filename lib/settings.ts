@@ -15,12 +15,15 @@ export interface Settings {
   container: VideoContainer;
   /** Idiomas de los subtítulos que se incrustan en el vídeo. Vacío: ninguno. */
   subtitles: string[];
+  /** Idiomas preferidos para el audio, por orden. Vacío: la pista que el vídeo traiga por defecto. */
+  audioLangs: string[];
 }
 
 export const QUALITY_CHOICES: readonly number[] = [2160, 1440, 1080, 720, 480, 360];
 export const AUDIO_FORMATS: readonly AudioFormat[] = ['mp3', 'm4a', 'opus'];
 export const CONTAINERS: readonly VideoContainer[] = ['mp4', 'mkv'];
 export const MAX_SUBTITLE_LANGS = 6;
+export const MAX_AUDIO_LANGS = 4;
 
 export const DEFAULT_SETTINGS: Settings = {
   enabled: true,
@@ -30,6 +33,7 @@ export const DEFAULT_SETTINGS: Settings = {
   audioFormat: 'mp3',
   container: 'mp4',
   subtitles: [],
+  audioLangs: [],
 };
 
 const KEY = 'settings';
@@ -39,14 +43,14 @@ const LANG = /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/;
  * Idiomas escritos por el usuario ("es, EN pt-BR") → códigos válidos sin repetir.
  * Lo que no parece un código de idioma se descarta: esto acaba en una orden de yt-dlp.
  */
-export function parseLanguages(input: unknown): string[] {
+export function parseLanguages(input: unknown, max = MAX_SUBTITLE_LANGS): string[] {
   const parts = Array.isArray(input) ? input : typeof input === 'string' ? input.split(/[\s,;]+/) : [];
   const langs: string[] = [];
   for (const part of parts) {
     const lang = typeof part === 'string' ? part.trim().toLowerCase() : '';
     if (LANG.test(lang) && lang !== 'all' && !langs.includes(lang)) langs.push(lang);
   }
-  return langs.slice(0, MAX_SUBTITLE_LANGS);
+  return langs.slice(0, max);
 }
 
 /** Convierte lo guardado (que puede venir de otra versión, o estar roto) en ajustes válidos. */
@@ -64,6 +68,7 @@ export function normalizeSettings(raw: unknown): Settings {
     audioFormat: oneOf(stored.audioFormat, AUDIO_FORMATS, DEFAULT_SETTINGS.audioFormat),
     container: oneOf(stored.container, CONTAINERS, DEFAULT_SETTINGS.container),
     subtitles: parseLanguages(stored.subtitles),
+    audioLangs: parseLanguages(stored.audioLangs, MAX_AUDIO_LANGS),
   };
 }
 

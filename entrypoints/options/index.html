@@ -21,6 +21,39 @@
     </header>
 
     <main class="sheet">
+      <section id="carpeta">
+        <h2>Carpeta de destino</h2>
+        <div class="row">
+          <div class="what">
+            <strong id="folder-path">Preguntando al ayudante…</strong>
+            <span id="folder-free"></span>
+          </div>
+          <div class="actions">
+            <button id="folder-pick" type="button" class="primary" hidden>Elegir carpeta…</button>
+            <button id="folder-open" type="button" class="ghost" hidden>Abrir</button>
+          </div>
+        </div>
+        <form id="folder-form" class="row" hidden>
+          <label class="what" for="folder-input">
+            <strong>Escribir la ruta</strong>
+            <span id="folder-example"></span>
+          </label>
+          <div class="actions">
+            <input id="folder-input" type="text" spellcheck="false" autocomplete="off" />
+            <button id="folder-use" type="submit" class="ghost">Usar</button>
+          </div>
+        </form>
+        <div id="folder-recent-row" class="row" hidden>
+          <div class="what">
+            <strong>Usadas antes</strong>
+            <span>Pulsa una para volver a guardar ahí.</span>
+          </div>
+          <div id="folder-recent" class="qualities" role="group" aria-label="Carpetas usadas antes"></div>
+        </div>
+        <p id="folder-message" class="notice" role="status" hidden></p>
+        <p id="folder-note" class="hint" hidden></p>
+      </section>
+
       <section>
         <h2>Descargas</h2>
         <div class="row">
@@ -58,6 +91,13 @@
           </label>
           <input id="subtitles" type="text" spellcheck="false" autocomplete="off" placeholder="es, en" />
         </div>
+        <div class="row">
+          <label class="what" for="audio-langs">
+            <strong>Idioma del audio</strong>
+            <span>Para películas y vídeos con varias pistas: se baja la primera de estas que el vídeo tenga, por orden. Vacío: la pista original.</span>
+          </label>
+          <input id="audio-langs" type="text" spellcheck="false" autocomplete="off" placeholder="es, en" />
+        </div>
         <p id="outdated" class="notice warn" hidden></p>
       </section>
 
@@ -75,7 +115,6 @@
       <section>
         <h2>Ayudante local</h2>
         <dl id="helper" class="facts"></dl>
-        <p id="folder-note" class="hint"></p>
       </section>
     </main>
 

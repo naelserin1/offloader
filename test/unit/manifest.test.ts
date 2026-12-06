@@ -25,6 +25,45 @@ seg-1.ts
 #EXT-X-ENDLIST
 `;
 
+const DUBBED = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Español",LANGUAGE="es",DEFAULT=YES,URI="audio/es.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="EN",URI="audio/en.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-hd",NAME="English 5.1",LANGUAGE="en",URI="audio/en51.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="sub",NAME="Français",LANGUAGE="fr",URI="subs/fr.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Raro",LANGUAGE="--exec",URI="audio/x.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,AUDIO="aud"
+720p/index.m3u8
+`;
+
+describe('idiomas del audio', () => {
+  it('HLS: los de las pistas de audio, sin repetir y sin contar los subtítulos', () => {
+    expect(parseHls(DUBBED, BASE)!.audioLangs).toEqual(['es', 'en']);
+  });
+
+  it('con una sola pista no hay nada que elegir', () => {
+    expect(parseHls(MASTER, BASE)!.audioLangs).toBeUndefined();
+    const single = DUBBED.split('\n').filter((line) => !/LANGUAGE="(EN|en)"/.test(line)).join('\n');
+    expect(parseHls(single, BASE)!.audioLangs).toBeUndefined();
+  });
+
+  it('DASH: el idioma de cada grupo de audio', () => {
+    const mpd = `<MPD><Period>
+      <AdaptationSet contentType="video"><Representation height="1080" bandwidth="5000000"/></AdaptationSet>
+      <AdaptationSet contentType="audio" lang="es"><Representation bandwidth="128000"/><Representation bandwidth="64000"/></AdaptationSet>
+      <AdaptationSet mimeType="audio/mp4" lang="en-US"><Representation bandwidth="128000"/></AdaptationSet>
+      <AdaptationSet contentType="text" lang="fr"><Representation bandwidth="1000"/></AdaptationSet>
+    </Period></MPD>`;
+    const info = parseDash(mpd)!;
+    expect(info.audioLangs).toEqual(['es', 'en-us']);
+    expect(info.variants).toEqual([{ width: undefined, height: 1080, bandwidth: 5000000 }]);
+  });
+
+  it('la lista hija no borra los idiomas de la maestra', () => {
+    const merged = mergeChildInfo(parseHls(DUBBED, BASE)!, parseHls(MEDIA, BASE)!);
+    expect(merged.audioLangs).toEqual(['es', 'en']);
+  });
+});
+
 describe('parseHls', () => {
   it('lee variantes y listas hijas de un maestro', () => {
     const info = parseHls(MASTER, BASE)!;

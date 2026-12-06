@@ -1,4 +1,5 @@
 import type { Candidate, Variant } from './types';
+import { docKindLabel } from './detect/docs';
 import { providerById } from './detect/embeds';
 import { pageProviderById } from './detect/pages';
 
@@ -48,8 +49,29 @@ export function kindLabel(candidate: Candidate): string {
       return providerById(candidate.provider)?.label ?? 'Incrustado';
     case 'page':
       return pageProviderById(candidate.provider)?.label ?? 'Página';
+    case 'doc':
+      return candidate.format ? docKindLabel(candidate.format) : 'Documento';
   }
 }
+
+/**
+ * Una carpeta en corto, para donde no cabe la ruta entera: sus dos últimos
+ * tramos ("Vídeos › Offloader"). La ruta completa va aparte, en el `title`.
+ */
+export function folderLabel(path: string | undefined): string {
+  if (!path) return '';
+  const parts = path.split(/[\\/]+/).filter(Boolean);
+  return parts.length === 0 ? path : parts.slice(-2).join(' › ');
+}
+
+/** "quedan 120 GB libres", o vacío si el ayudante no lo sabe. */
+export function freeSpaceLabel(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
+  return `${formatSize(bytes)} libres`;
+}
+
+/** Por debajo de esto conviene avisar antes de bajar una película. */
+export const LOW_SPACE_BYTES = 2 * 1024 * 1024 * 1024;
 
 /** Nombre corto para la lista: el último tramo de la ruta, o el host si no dice nada. */
 export function shortName(url: string): string {

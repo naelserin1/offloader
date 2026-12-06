@@ -31,7 +31,7 @@ export default defineConfig({
   manifestVersion: 3,
   manifest: ({ browser, mode }) => ({
     name: 'Offloader',
-    description: 'Descarga el vídeo que estás viendo para tenerlo offline.',
+    description: 'Descarga el vídeo que estás viendo, y las presentaciones y documentos de la página, para tenerlos offline.',
     // La misma dirección que PROJECT_URL en lib/hints.ts: de ahí sale el ayudante.
     homepage_url: 'https://github.com/naelserin1/offloader',
     // Solo lo que se usa. Añade un permiso cuando haya código que lo necesite, no antes.

@@ -8,6 +8,7 @@ import type {
   TabState,
 } from '../types';
 import { candidateId, pathKey } from './classify';
+import { docSpecs } from './docs';
 import { mergeDrm } from './drm';
 import { providerById } from './embeds';
 import { matchPage } from './pages';
@@ -19,6 +20,11 @@ import { matchPage } from './pages';
 
 /** Tope de candidatos por pestaña, para que una página ruidosa no llene el almacenamiento. */
 export const MAX_CANDIDATES = 40;
+
+/** Los documentos se cuentan aparte: un temario con muchos PDF no deja sin sitio a los vídeos. */
+export const MAX_DOCS = 80;
+
+const isDoc = (candidate: Candidate): boolean => candidate.kind === 'doc';
 
 /** Cuántos grupos de peticiones se guardan por pestaña. */
 export const MAX_SEEN = 40;
@@ -63,8 +69,11 @@ export function addCandidate(state: TabState, candidate: Candidate): TabState {
   if (existing) {
     // Lo visto por red manda sobre lo visto en el DOM: trae cabeceras y tamaño reales.
     const networkWins = candidate.source === 'network' && existing.source === 'dom';
+    // El texto del enlace dice más que el nombre del archivo: si la página lo da, se queda.
+    const label = (candidate.source === 'dom' ? candidate.label : undefined) ?? existing.label ?? candidate.label;
     const addsNothing =
       !networkWins &&
+      label === existing.label &&
       (existing.size !== undefined || candidate.size === undefined) &&
       (existing.headers !== undefined || candidate.headers === undefined) &&
       (existing.contentType !== undefined || candidate.contentType === undefined);
@@ -77,6 +86,7 @@ export function addCandidate(state: TabState, candidate: Candidate): TabState {
       size: base.size ?? other.size,
       headers: base.headers ?? other.headers,
       contentType: base.contentType ?? other.contentType,
+      ...(label !== undefined ? { label } : {}),
       manifest: existing.manifest,
       inspectError: existing.inspectError,
       detectedAt: existing.detectedAt,
@@ -86,7 +96,8 @@ export function addCandidate(state: TabState, candidate: Candidate): TabState {
 
   // Lista hija de un maestro que ya conocemos: no es un vídeo aparte.
   if (candidate.kind === 'hls' && childKeys(state).has(pathKey(candidate.url))) return state;
-  if (state.candidates.length >= MAX_CANDIDATES) return state;
+  const sameGroup = state.candidates.filter((c) => isDoc(c) === isDoc(candidate)).length;
+  if (sameGroup >= (isDoc(candidate) ? MAX_DOCS : MAX_CANDIDATES)) return state;
   return { ...state, candidates: [...state.candidates, candidate] };
 }
 
@@ -146,24 +157,19 @@ export function addDrmSignals(state: TabState, systems: readonly DrmSystem[]): T
   return { ...state, drmSignals: mergeDrm(state.drmSignals, systems) };
 }
 
-const ORDER: Record<CandidateKind, number> = { page: 0, embed: 1, hls: 2, dash: 2, direct: 3 };
+const ORDER: Record<CandidateKind, number> = { page: 0, embed: 1, hls: 2, dash: 2, direct: 3, doc: 4 };
 
 /**
- * Si la página es de una plataforma que yt-dlp sabe leer (YouTube, Vimeo…), la
- * propia página pasa a ser un candidato. No depende de nada que diga la página:
- * sale de la URL de la pestaña.
+ * Lo que sale de la dirección de la pestaña, sin depender de nada que diga la
+ * página: la propia página como vídeo, si es de una plataforma que yt-dlp sabe
+ * leer (YouTube, Vimeo…), y las formas de exportar un documento de Google.
  */
 export function withPageCandidate(state: TabState, now: number): TabState {
   const provider = matchPage(state.pageUrl);
-  const id = provider ? candidateId('page', state.pageUrl) : null;
-  const stale = state.candidates.filter((c) => c.kind === 'page' && c.id !== id);
-  const present = id !== null && state.candidates.some((c) => c.id === id);
-  if (stale.length === 0 && (id === null || present)) return state;
-
-  const candidates = state.candidates.filter((c) => c.kind !== 'page' || c.id === id);
-  if (provider && id && !present) {
-    candidates.push({
-      id,
+  const wanted: Candidate[] = [];
+  if (provider) {
+    wanted.push({
+      id: candidateId('page', state.pageUrl),
       kind: 'page',
       url: state.pageUrl,
       frameId: 0,
@@ -172,19 +178,94 @@ export function withPageCandidate(state: TabState, now: number): TabState {
       detectedAt: now,
     });
   }
-  return { ...state, candidates };
+  for (const spec of docSpecs({ url: state.pageUrl })) {
+    // Solo los que salen de la dirección sin más (documentos de Google). Un PDF abierto en la
+    // pestaña llega por la red, con su tipo de verdad: una página puede acabar en `.pdf`.
+    if (spec.group) wanted.push(docCandidate(spec, 0, 'page', now));
+  }
+
+  const fromPage = (c: Candidate): boolean => c.source === 'page';
+  const ids = new Set(wanted.map((c) => c.id));
+  const present = new Set(state.candidates.filter(fromPage).map((c) => c.id));
+  const stale = state.candidates.some((c) => fromPage(c) && !ids.has(c.id));
+  const missing = wanted.filter((c) => !present.has(c.id));
+  if (!stale && missing.length === 0) return state;
+  return { ...state, candidates: [...state.candidates.filter((c) => !fromPage(c) || ids.has(c.id)), ...missing] };
+}
+
+/** Monta el candidato de un documento a partir de lo que se sabe de él. */
+export function docCandidate(
+  spec: { url: string; format: Candidate['format']; label?: string; group?: string },
+  frameId: number,
+  source: Candidate['source'],
+  now: number,
+  extra: Partial<Pick<Candidate, 'headers' | 'contentType' | 'size'>> = {},
+): Candidate {
+  return {
+    id: candidateId('doc', spec.url),
+    kind: 'doc',
+    url: spec.url,
+    frameId,
+    source,
+    format: spec.format,
+    ...(spec.label ? { label: spec.label } : {}),
+    ...(spec.group ? { group: spec.group } : {}),
+    ...extra,
+    detectedAt: now,
+  };
 }
 
 /**
- * Candidatos en el orden en que se enseñan: la página, incrustados, streams,
+ * La pestaña cambió de dirección: la lista empieza de cero. Se conserva una
+ * sola cosa: el documento que resulta ser la página nueva (un PDF abierto en la
+ * pestaña), porque su respuesta llega antes que el aviso del cambio de dirección.
+ */
+export function resetTab(state: TabState, url: string, now: number): TabState {
+  const carried = state.candidates.filter(
+    (c) => isDoc(c) && c.source === 'network' && c.frameId === 0 && samePage(c.url, url),
+  );
+  return withPageCandidate({ ...emptyTab(url), candidates: carried }, now);
+}
+
+/**
+ * Vídeos en el orden en que se enseñan: la página, incrustados, streams,
  * archivos. En una plataforma conocida lo visto en la red se esconde: son
- * trozos sueltos que no se pueden descargar por separado.
+ * trozos sueltos que no se pueden descargar por separado. Los documentos van
+ * aparte (`visibleDocs`): tienen su propia lista y el gesto no los toca.
  */
 export function visibleCandidates(state: TabState): Candidate[] {
   const onPlatform = state.candidates.some((c) => c.kind === 'page');
   return state.candidates
-    .filter((c) => !(onPlatform && c.source === 'network'))
+    .filter((c) => !isDoc(c) && !(onPlatform && c.source === 'network'))
     .sort((a, b) => ORDER[a.kind] - ORDER[b.kind] || a.detectedAt - b.detectedAt);
+}
+
+/** Un documento, con las formas en que se puede guardar (casi siempre una sola). */
+export interface DocEntry {
+  /** Clave estable de la fila. */
+  key: string;
+  /** Primero la forma preferida. */
+  options: Candidate[];
+}
+
+/**
+ * Presentaciones y documentos de la pestaña. Primero el que se está viendo
+ * (visto en la red, o la propia página) y luego los enlaces, en el orden en que
+ * aparecen. Un mismo documento en varios formatos es una sola entrada.
+ */
+export function visibleDocs(state: TabState): DocEntry[] {
+  const docs = state.candidates
+    .filter(isDoc)
+    .map((candidate, index) => ({ candidate, index }))
+    .sort((a, b) => Number(a.candidate.source === 'dom') - Number(b.candidate.source === 'dom') || a.index - b.index);
+  const entries = new Map<string, DocEntry>();
+  for (const { candidate } of docs) {
+    const key = candidate.group ?? candidate.id;
+    const entry = entries.get(key);
+    if (entry) entry.options.push(candidate);
+    else entries.set(key, { key, options: [candidate] });
+  }
+  return [...entries.values()];
 }
 
 /**

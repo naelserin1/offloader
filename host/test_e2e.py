@@ -2,7 +2,8 @@
 
 Instala el ayudante en una carpeta desechable, arranca su lanzador como lo haría
 el navegador y descarga de verdad (yt-dlp + ffmpeg) de un servidor local con
-vídeos sintéticos. Es la prueba que corre en Linux, macOS y Windows.
+vídeos sintéticos y documentos de prueba. También cambia la carpeta de destino,
+con un diálogo de mentira. Es la prueba que corre en Linux, macOS y Windows.
 
     python -m unittest host/test_e2e.py
 
@@ -39,6 +40,17 @@ MISSING = [name for name, path in TOOLS.items() if not path]
 # falta una herramienta es que el entorno está mal montado, y tiene que fallar.
 REQUIRED = os.environ.get("OFFLOADER_REQUIRE_E2E") == "1"
 SECONDS = 3
+PDF = b"%PDF-1.4\n" + b"apuntes de prueba " * 20000 + b"\n%%EOF\n"
+PPTX = b"PK\x03\x04" + bytes(range(256)) * 600
+# Un diálogo de carpetas de mentira: contesta lo que diga un archivo (la carpeta y, debajo,
+# cuánto tarda), y si el archivo no está es que el usuario canceló.
+FAKE_DIALOG = """#!/bin/sh
+[ -f "$OFFLOADER_FAKE_ANSWER" ] || exit 1
+delay=$(sed -n 2p "$OFFLOADER_FAKE_ANSWER")
+[ -n "$delay" ] && sleep "$delay"
+sed -n 1p "$OFFLOADER_FAKE_ANSWER"
+"""
+FAKE_DIALOG_WORKS = sys.platform.startswith("linux")
 
 
 def ffmpeg(*args) -> None:
@@ -52,8 +64,14 @@ def make_media(media: Path) -> None:
         "-f", "lavfi", "-i", f"sine=frequency=440:duration={SECONDS}",
     ]  # fmt: skip
     codecs = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-g", "25", "-c:a", "aac"]
-    for folder in ("hls", "aes", "dash", "privado", "lento"):
+    for folder in ("hls", "aes", "dash", "privado", "lento", "multi", "docs"):
         (media / folder).mkdir(parents=True)
+
+    (media / "docs" / "apuntes.pdf").write_bytes(PDF)
+    (media / "docs" / "tema.pptx").write_bytes(PPTX)
+    (media / "privado" / "tema.pptx").write_bytes(PPTX)
+    # Lo que devuelve un sitio cuando la sesión caducó: una página, aunque la dirección acabe en .pdf.
+    (media / "docs" / "caducado.pdf").write_bytes(b"<!doctype html><title>Inicia sesion</title>" + b" " * 4000)
 
     ffmpeg(*source, *codecs, "-movflags", "+faststart", str(media / "clip.mp4"))
     shutil.copyfile(media / "clip.mp4", media / "privado" / "clip.mp4")
@@ -70,6 +88,23 @@ def make_media(media: Path) -> None:
            "-hls_key_info_file", str(info),
            "-hls_segment_filename", str(media / "aes" / "seg_%03d.ts"), str(media / "aes" / "index.m3u8"))  # fmt: skip
     info.unlink()
+
+    # Una película con dos pistas de audio. Se distinguen por su frecuencia de muestreo.
+    hls = ["-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod"]
+    multi = media / "multi"
+    ffmpeg(*source[:4], "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-g", "25", "-an",
+           *hls, "-hls_segment_filename", str(multi / "v_%03d.ts"), str(multi / "video.m3u8"))  # fmt: skip
+    for lang, rate in (("es", 44100), ("en", 48000)):
+        ffmpeg("-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={rate}:duration={SECONDS}", "-c:a", "aac",
+               *hls, "-hls_segment_filename", str(multi / f"{lang}_%03d.ts"), str(multi / f"audio_{lang}.m3u8"))  # fmt: skip
+    (multi / "master.m3u8").write_text(
+        "#EXTM3U\n#EXT-X-VERSION:3\n"
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Español",LANGUAGE="es",DEFAULT=YES,AUTOSELECT=YES,URI="audio_es.m3u8"\n'
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=NO,AUTOSELECT=YES,URI="audio_en.m3u8"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=320x180,CODECS="avc1.42c00d,mp4a.40.2",AUDIO="aud"\n'
+        "video.m3u8\n",
+        encoding="utf-8",
+    )
 
     # ffmpeg escribe los trozos del DASH junto al manifiesto, con rutas relativas a la carpeta de trabajo.
     subprocess.run(
@@ -161,13 +196,14 @@ class Helper:
 
 def probe(path: str) -> dict:
     out = subprocess.run(
-        [TOOLS["ffprobe"], "-v", "error", "-show_entries", "stream=codec_type,codec_name:format=duration", "-of", "json", path],
+        [TOOLS["ffprobe"], "-v", "error", "-show_entries", "stream=codec_type,codec_name,sample_rate:format=duration", "-of", "json", path],
         capture_output=True, text=True, check=True, timeout=60,
     ).stdout  # fmt: skip
     info = json.loads(out)
     kinds = [stream["codec_type"] for stream in info["streams"]]
     return {"video": "video" in kinds, "audio": "audio" in kinds, "subtitle": "subtitle" in kinds,
             "codecs": [stream["codec_name"] for stream in info["streams"]],
+            "rates": [int(stream["sample_rate"]) for stream in info["streams"] if stream["codec_type"] == "audio"],
             "duration": float(info["format"]["duration"])}  # fmt: skip
 
 
@@ -197,7 +233,17 @@ class EndToEnd(unittest.TestCase):
             APPDATA=str(cls.home / "AppData" / "Roaming"),
             LOCALAPPDATA=str(cls.home / "AppData" / "Local"),
             OFFLOADER_TMP=str(cls.private),
+            # Nunca el diálogo de verdad: en una prueba no hay quien lo conteste.
+            OFFLOADER_PICKER="zenity",
+            OFFLOADER_FAKE_ANSWER=str(root / "respuesta-del-dialogo"),
         )
+        cls.answer = root / "respuesta-del-dialogo"
+        if FAKE_DIALOG_WORKS:
+            fake = root / "bin"
+            fake.mkdir()
+            (fake / "zenity").write_text(FAKE_DIALOG, encoding="utf-8")
+            (fake / "zenity").chmod(0o755)
+            cls.env["PATH"] = str(fake) + os.pathsep + cls.env.get("PATH", "")
         cls.private.mkdir(parents=True)
         # La configuración se escribe antes de instalar: el instalador la respeta.
         with mock.patch.dict(os.environ, cls.env, clear=True):
@@ -255,6 +301,9 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(pong["ffmpeg"])
         self.assertRegex(pong["ytDlp"] or "", r"^\d{4}\.\d+\.\d+")
         self.assertEqual(Path(pong["outDir"]), self.out)
+        self.assertEqual(pong["recentDirs"], [])
+        self.assertGreater(pong["freeBytes"], 0)
+        self.assertEqual(pong["picker"], FAKE_DIALOG_WORKS)
         self.assertIsInstance(pong["crypto"], bool)
         if host.platform_name() != "linux":
             self.assertFalse(pong["sandbox"])
@@ -341,6 +390,186 @@ class EndToEnd(unittest.TestCase):
         self.helper.send({"type": "reveal", "path": str(self.home / "no-esta-en-el-destino.txt")})
         self.helper.send({"type": "ping"})
         self.assertEqual(self.helper.wait(lambda e: e["type"] == "pong")["version"], host.VERSION)
+
+    # --- Documentos ---
+
+    def test_15_un_pdf(self):
+        before = len(self.helper.seen)
+        done = self.download("/docs/apuntes.pdf", "Apuntes del tema 1: redes", document={"format": "pdf"})
+        self.assertEqual(done["type"], "done", done)
+        saved = Path(done["path"])
+        self.assertEqual((saved.parent, saved.name), (self.out, "Apuntes del tema 1 redes.pdf"))
+        self.assertEqual(saved.read_bytes(), PDF)
+        self.assertEqual(done["size"], len(PDF))
+        progress = [e for e in self.helper.seen[before:] if e["type"] == "progress" and e.get("percent") is not None]
+        self.assertTrue(progress, "un documento también dice cuánto lleva")
+
+    def test_16_una_presentacion_tras_iniciar_sesion(self):
+        refused = self.download("/privado/tema.pptx", "Tema sin sesión", document={"format": "pptx"})
+        self.assertEqual(refused["type"], "error", refused)
+        self.assertIn("iniciar sesión", refused["message"])
+        self.assertEqual(list(self.out.glob("Tema sin sesión*")), [])
+
+        name, value = SESSION_COOKIE.split("=")
+        cookie = {"name": name, "value": value, "domain": "127.0.0.1", "path": "/", "secure": False,
+                  "httpOnly": True, "hostOnly": True}  # fmt: skip
+        done = self.download("/privado/tema.pptx", "Tema 2", document={"format": "pptx"}, cookies=[cookie])
+        self.assertEqual(done["type"], "done", done)
+        self.assertEqual(Path(done["path"]).name, "Tema 2.pptx")
+        self.assertEqual(Path(done["path"]).read_bytes(), PPTX)
+        leftovers = list((self.private / "offloader").iterdir()) if (self.private / "offloader").exists() else []
+        self.assertEqual(leftovers, [], "las cookies se borran antes de avisar")
+
+    def test_17_una_pagina_web_no_se_guarda_como_documento(self):
+        refused = self.download("/docs/caducado.pdf", "Caducado", document={"format": "pdf"})
+        self.assertEqual((refused["type"], refused.get("message")), ("error", host.HTML_INSTEAD))
+        # Ni un tipo que no sea de documento, ni un PDF que resulta ser otra cosa.
+        self.assertEqual(self.download("/docs/apuntes.pdf", "Programa", document={"format": "exe"})["type"], "error")
+        wrong = self.download("/docs/tema.pptx", "Disfrazado", document={"format": "pdf"})
+        self.assertEqual(wrong["type"], "error", wrong)
+        self.assertIn("no es un archivo PDF", wrong["message"])
+        for name in ("Caducado", "Programa", "Disfrazado"):
+            self.assertEqual(list(self.out.glob(f"{name}*")), [], name)
+
+    # --- Carpeta de destino ---
+
+    def folder(self, kind: str, timeout=60, **extra) -> dict:
+        type(self).counter += 1
+        request = f"carpeta-{self.counter}"
+        self.helper.send({"type": kind, "id": request, **extra})
+        return self.helper.wait(lambda e: e["type"] == "folder" and e.get("id") == request, timeout=timeout)
+
+    def test_18_cambiar_de_carpeta_y_volver(self):
+        cinema = self.home / "Cine de prueba ñ"
+        reply = self.folder("set-folder", path=str(cinema))
+        self.assertEqual((reply["ok"], Path(reply["outDir"]), [Path(p) for p in reply["recentDirs"]]), (True, cinema, [self.out]))
+        self.assertGreater(reply["freeBytes"], 0)
+        try:
+            done = self.download("/clip.mp4", "Película")
+            self.assertEqual(done["type"], "done", done)
+            self.assertEqual(Path(done["path"]), cinema / "Película.mp4")
+            self.assertTrue(probe(done["path"])["video"])
+            self.assertEqual([p.name for p in cinema.iterdir()], ["Película.mp4"], "ni carpetas de trabajo ni restos")
+
+            # Queda apuntado para la próxima vez, sin perder el resto de la configuración.
+            with mock.patch.dict(os.environ, self.env, clear=True):
+                saved = json.loads(host.config_path().read_text(encoding="utf-8"))
+            self.assertEqual(Path(saved["outDir"]), cinema)
+            self.assertEqual(saved["ytDlp"], TOOLS["yt-dlp"])
+            self.helper.send({"type": "ping"})
+            self.assertEqual(Path(self.helper.wait(lambda e: e["type"] == "pong")["outDir"]), cinema)
+
+            # Una carpeta que no vale se dice y no cambia nada.
+            for bad in (str(self.home / ".config" / "autostart"), "relativa/sin/raiz", ""):
+                refused = self.folder("set-folder", path=bad)
+                self.assertEqual((refused["ok"], Path(refused["outDir"])), (False, cinema), bad)
+                self.assertTrue(refused["error"])
+            self.assertFalse((self.home / ".config" / "autostart").exists())
+        finally:
+            back = self.folder("set-folder", path=str(self.out))
+        self.assertEqual((back["ok"], Path(back["outDir"]), [Path(p) for p in back["recentDirs"]]), (True, self.out, [cinema]))
+        self.assert_saved(self.download("/clip.mp4", "De vuelta"), "De vuelta.mp4")
+
+    def test_19_elegir_carpeta_con_el_dialogo_del_sistema(self):
+        if not FAKE_DIALOG_WORKS:
+            # Aquí el diálogo de verdad no se puede abrir en una prueba: se comprueba que, sin
+            # forma de abrirlo, se dice y se sigue pudiendo escribir la ruta.
+            reply = self.folder("pick-folder")
+            self.assertEqual((reply["ok"], reply.get("error"), Path(reply["outDir"])), (False, host.NO_PICKER_HINT, self.out))
+            return
+        chosen = self.home / "Elegida en el diálogo"
+        chosen.mkdir()
+        before = len(self.helper.seen)
+        self.answer.write_text(f"{chosen}\n{host.HEARTBEAT_INTERVAL + 1}\n", encoding="utf-8")
+        try:
+            reply = self.folder("pick-folder")
+            self.assertEqual((reply["ok"], Path(reply["outDir"])), (True, chosen))
+            waiting = [e for e in self.helper.seen[before:] if e["type"] == "waiting"]
+            self.assertTrue(waiting, "con el diálogo abierto el ayudante avisa de que sigue esperando")
+
+            # Cancelar el diálogo no cambia nada.
+            self.answer.unlink()
+            reply = self.folder("pick-folder")
+            self.assertEqual((reply["ok"], reply.get("cancelled"), Path(reply["outDir"])), (False, True, chosen))
+
+            # Lo elegido en el diálogo pasa por la misma validación que una ruta escrita.
+            self.answer.write_text(f"{self.home / '.ssh'}\n", encoding="utf-8")
+            reply = self.folder("pick-folder")
+            self.assertEqual((reply["ok"], Path(reply["outDir"])), (False, chosen))
+            self.assertIn("oculta", reply["error"])
+        finally:
+            self.answer.unlink(missing_ok=True)
+            self.folder("set-folder", path=str(self.out))
+
+    # --- Películas: idioma del audio y varias descargas ---
+
+    def test_20_la_pista_de_audio_en_el_idioma_pedido(self):
+        for lang, rate in (("en", 48000), ("es", 44100)):
+            info = self.assert_saved(self.download("/multi/master.m3u8", f"Película en {lang}", audioLangs=[lang]), f"Película en {lang}.mp4")
+            self.assertTrue(info["video"])
+            self.assertEqual(info["rates"], [rate], lang)
+        # Un idioma que la película no trae no la deja sin audio.
+        info = self.assert_saved(self.download("/multi/master.m3u8", "Película en francés", audioLangs=["fr"]), "Película en francés.mp4")
+        self.assertEqual((info["video"], len(info["rates"])), (True, 1))
+        # Y en solo audio también se respeta.
+        info = self.assert_saved(
+            self.download("/multi/master.m3u8", "Banda sonora", mode="audio", audioFormat="m4a", audioLangs=["en"]), "Banda sonora.m4a"
+        )
+        self.assertEqual((info["video"], info["rates"]), (False, [48000]))
+
+    def slow(self, job_id: str, **extra) -> None:
+        self.helper.send({"type": "download", "id": job_id, "url": self.site + "/lento/clip.mp4", "name": f"Cola {job_id}",
+                          "headers": {}, "cookies": [], **extra})  # fmt: skip
+
+    def test_21_la_cuarta_descarga_espera_su_turno_si_se_pide_cola(self):
+        started = lambda job: lambda e: e.get("id") == job and e["type"] == "progress" and e["stage"] == "downloading"  # noqa: E731
+        jobs = [f"cola-{n}" for n in range(1, 6)]
+        try:
+            for job in jobs[:3]:
+                self.slow(job, queue=True)
+            for job in jobs[:3]:
+                self.helper.wait(started(job))
+            before = len(self.helper.seen)
+
+            # Sin pedir cola, la cuarta se rechaza como hacía la versión anterior.
+            self.slow("sin-cola")
+            refused = self.helper.finished("sin-cola")
+            self.assertEqual(refused["type"], "error")
+            self.assertIn("3 descargas en marcha", refused["message"])
+
+            # Con cola, espera. Y se le dice.
+            self.slow(jobs[3], queue=True)
+            self.slow(jobs[4], queue=True)
+            for job in jobs[3:]:
+                self.helper.wait(lambda e, job=job: e.get("id") == job and e["type"] == "progress" and e["stage"] == "queued")
+            self.assertFalse(any(started(job)(e) for job in jobs[3:] for e in self.helper.seen[before:]))
+
+            # Al quedar un hueco entra la que llevaba más tiempo esperando.
+            self.helper.send({"type": "cancel", "id": jobs[0]})
+            self.assertEqual(self.helper.finished(jobs[0])["type"], "cancelled")
+            self.helper.wait(started(jobs[3]))
+            self.assertFalse(any(started(jobs[4])(e) for e in self.helper.seen[before:]), "la quinta sigue esperando")
+
+            # Una que espera también se puede cancelar.
+            self.helper.send({"type": "cancel", "id": jobs[4]})
+            self.assertEqual(self.helper.finished(jobs[4])["type"], "cancelled")
+        finally:
+            for job in jobs:
+                self.helper.send({"type": "cancel", "id": job})
+        # Las tres cancelaciones llegan en cualquier orden: se esperan juntas, no una tras otra,
+        # porque `wait` descarta lo que no busca y una que llegara antes de tiempo se perdería.
+        pending = set(jobs[1:4])
+        ends = {}
+        while pending:
+            event = self.helper.wait(lambda e: e.get("id") in pending and e["type"] in ("done", "error", "cancelled"))
+            ends[event["id"]] = event["type"]
+            pending.discard(event["id"])
+        self.assertEqual(ends, {job: "cancelled" for job in jobs[1:4]})
+        self.assertEqual([path.name for path in self.out.glob("Cola*")], [])
+
+    def test_99_no_queda_ninguna_carpeta_de_trabajo(self):
+        hidden = [path.name for path in self.out.iterdir() if path.name.startswith(".")]
+        self.assertEqual(hidden, [])
 
 
 if __name__ == "__main__":

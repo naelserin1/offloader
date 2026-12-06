@@ -1,10 +1,13 @@
 import type { FrameReport, PageReport, TabState } from './types';
 import { drmLabel } from './detect/drm';
-import { candidateDrm, tabDrm, visibleCandidates } from './detect/state';
+import { candidateDrm, tabDrm, visibleCandidates, visibleDocs } from './detect/state';
 import { formatSize, kindLabel, qualityLabel } from './format';
 
 /** Cuántos grupos de peticiones se enseñan en el diagnóstico. */
 const SEEN_SHOWN = 15;
+/** Cuántos documentos se listan: un temario puede tener decenas. */
+const DOCS_SHOWN = 10;
+const SOURCE_NAMES = { network: 'visto en red', dom: 'visto en el DOM', page: 'la propia página' } as const;
 
 /**
  * URL apta para pegar en un chat: sin query ni fragmento, y con los tramos de
@@ -102,6 +105,16 @@ export function buildDiagnostic(state: TabState, meta: DiagnosticMeta, page?: Pa
     const own = candidateDrm(c);
     if (own.length > 0) lines.push(`   DRM: ${drmLabel(own)}`);
   });
+
+  // De los documentos, tipo y dirección recortada. El texto del enlace no: lo escribe la página.
+  const docs = visibleDocs(state);
+  lines.push(`Documentos: ${docs.length}`);
+  for (const entry of docs.slice(0, DOCS_SHOWN)) {
+    const doc = entry.options[0]!;
+    const formats = entry.options.map((c) => (c.format ?? '?').toUpperCase()).join('/');
+    lines.push(`- ${formats} · ${SOURCE_NAMES[doc.source]} · ${redactUrl(doc.url)}`);
+  }
+  if (docs.length > DOCS_SHOWN) lines.push(`  … y ${docs.length - DOCS_SHOWN} más`);
 
   if (page) {
     lines.push(`Permiso para todos los sitios: ${page.hasPermission ? 'sí' : 'NO'}`);

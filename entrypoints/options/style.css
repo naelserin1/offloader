@@ -93,6 +93,43 @@ body.options {
   cursor: pointer;
 }
 
+/* Botones y cajas a la derecha de una fila (carpeta de destino). */
+.actions {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.row .actions input[type='text'] {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+#folder-path {
+  overflow-wrap: anywhere;
+}
+
+#folder-free.warn {
+  color: var(--warn);
+}
+
+.sheet .notice[data-state='ok'] {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.sheet .notice[data-state='info'] {
+  background: var(--page);
+  color: var(--muted);
+}
+
+.sheet section > .hint {
+  padding-top: 13px;
+}
+
 .row input[type='checkbox'] {
   width: 17px;
   height: 17px;

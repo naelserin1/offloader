@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Película de prueba</title>
+  </head>
+  <body>
+    <h1>Película con dos idiomas</h1>
+    <p>Un HLS con el vídeo por un lado y dos pistas de audio, español e inglés, por otro.</p>
+    <script>
+      // Lo que haría el reproductor: la lista maestra, la del vídeo y la del audio elegido.
+      (async () => {
+        await fetch('media/multi/master.m3u8');
+        await fetch('media/multi/video.m3u8');
+        await fetch('media/multi/audio_es.m3u8');
+        await fetch('media/multi/v_000.ts');
+      })();
+    </script>
+  </body>
+</html>

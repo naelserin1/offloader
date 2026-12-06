@@ -6,7 +6,8 @@
 //   node test/integration/detect.mjs firefox   solo uno (necesita "npm run build" antes)
 //
 // Antes, una vez: scripts/make-fixtures.sh
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startServer } from '../../scripts/serve-fixtures.mjs';
@@ -30,7 +31,7 @@ const shots = process.env.SCREENSHOT_DIR;
 /** API de la extensión dentro de una de sus páginas, se llame `browser` o `chrome`. */
 const API = '(globalThis.browser ?? globalThis.chrome)';
 
-async function run(browser, site) {
+async function run(browser, site, requests) {
   const { check, section, summary } = checker();
 
   // Una página de la propia extensión, para consultar sus APIs.
@@ -300,10 +301,186 @@ async function run(browser, site) {
   await msePage.close();
 
   // ---------------------------------------------------------------------------
+  section('Página con presentaciones y documentos');
+  const docsUrl = `${site}/docs.html`;
+  const docsMark = requests.length;
+  const docsPage = await browser.open(docsUrl);
+  const pathOf = (candidate) => new URL(candidate.url).pathname;
+  const docs = await waitFor(docsUrl, 'los seis documentos', (s) => {
+    const found = byKind(s, 'doc');
+    const viewer = found.find((c) => pathOf(c) === '/media/docs/esquema.pdf');
+    return found.length === 6 && viewer?.source === 'network' && viewer.label === 'Esquema de la red';
+  });
+  {
+    const s = docs.state;
+    const all = byKind(s, 'doc');
+    const at = (path) => all.find((c) => pathOf(c) === path);
+    check('hay seis documentos y ningún vídeo', s.candidates.length === 6, s.candidates.map((c) => c.url));
+    check('el contador del icono los cuenta', docs.badge === '6', docs.badge);
+    const notes = at('/media/docs/apuntes.pdf');
+    check(
+      'un enlace a un PDF: visto en la página, con el texto del enlace',
+      notes?.source === 'dom' && notes.format === 'pdf' && notes.label === 'Apuntes del tema 3',
+      notes,
+    );
+    check('una presentación de PowerPoint', at('/media/docs/tema-1.pptx')?.format === 'pptx', at('/media/docs/tema-1.pptx'));
+    const viewer = at('/media/docs/esquema.pdf');
+    check(
+      'el documento de un visor incrustado: visto en la red, con el título del visor',
+      viewer?.source === 'network' && viewer.format === 'pdf' && viewer.label === 'Esquema de la red',
+      viewer,
+    );
+    const api = at('/api/material/7');
+    check(
+      'una dirección sin extensión se reconoce por el nombre que le da el sitio',
+      api?.source === 'network' && api.format === 'pdf' && api.label === 'Guia del curso.pdf',
+      api,
+    );
+    check('una página con ".pdf" en su dirección no es un documento', !all.some((c) => c.url.includes('resumen.pdf')), all.map((c) => c.url));
+  }
+  // Margen para que, si fuera a pedir algún documento por su cuenta, ya lo hubiera hecho.
+  await new Promise((done) => setTimeout(done, 1500));
+  {
+    const since = requests.slice(docsMark);
+    const count = (path) => since.filter((r) => r.path === path).length;
+    const linked = ['/media/docs/apuntes.pdf', '/media/docs/tema-1.pptx', '/private/media/docs/apuntes.pdf', '/docs/caducado.pdf'];
+    check(
+      'no pide por su cuenta ningún documento que la página solo enlaza',
+      linked.every((path) => count(path) === 0),
+      since.filter((r) => linked.includes(r.path)),
+    );
+    const seen = { visor: count('/media/docs/esquema.pdf'), api: count('/api/material/7') };
+    check('ni vuelve a pedir los que el navegador ya pidió', seen.visor === 1 && seen.api === 1, seen);
+  }
+
+  const docsPopup = await browser.open(browser.extensionUrl(`popup.html?tab=${docs.tabId}`));
+  const docsView = await poll(async () => {
+    const view = await docsPopup.evaluate(`({
+      tab: document.body.dataset.tab,
+      panel: getComputedStyle(document.querySelector('.panel[data-panel=docs]')).display,
+      count: document.querySelector('#count-docs').textContent,
+      videosHidden: document.querySelector('#count-videos').hidden,
+      status: document.querySelector('#status').textContent,
+      names: [...document.querySelectorAll('#doc-list .candidate .name')].map((n) => n.textContent),
+      badges: [...document.querySelectorAll('#doc-list .candidate .badge')].map((n) => n.textContent),
+      meta: [...document.querySelectorAll('#doc-list .candidate .meta')].map((n) => n.textContent),
+      kinds: [...document.querySelectorAll('#doc-list .candidate .meta')].map((n) => n.title),
+      bar: !document.querySelector('#docs-bar').hidden,
+      summary: document.querySelector('#docs-summary').textContent,
+      all: document.querySelector('#docs-all').textContent,
+      helper: document.querySelector('#docs-helper').hidden ? '' : document.querySelector('#docs-helper').textContent,
+      disabled: [...document.querySelectorAll('#doc-list button.download')].map((b) => b.disabled),
+      folder: document.querySelector('#folder').hidden,
+    })`);
+    return view.names.length === 6 && view.helper ? view : null;
+  }, 'la pestaña Documentos del popup');
+  check(
+    'una página que solo tiene documentos se abre por la pestaña Documentos',
+    docsView.tab === 'docs' && docsView.panel !== 'none' && docsView.count === '6' && docsView.videosHidden && docsView.status === '6 documentos en esta pestaña',
+    docsView,
+  );
+  check(
+    'cada documento sale con su nombre: el del enlace, el del sitio o el de su dirección',
+    String([...docsView.names].sort()) === String(['Apuntes del tema 3', 'Esquema de la red', 'Examen resuelto', 'Guia del curso', 'Guía del alumno', 'tema 1'].sort()),
+    docsView.names,
+  );
+  check(
+    'primero los que el navegador ya ha pedido',
+    String(docsView.names.slice(0, 2).sort()) === 'Esquema de la red,Guia del curso',
+    docsView.names,
+  );
+  check(
+    'y con su tipo: cinco PDF y una presentación',
+    docsView.badges.filter((b) => b === 'PDF').length === 5 &&
+      docsView.badges.filter((b) => b === 'PPTX').length === 1 &&
+      docsView.meta.filter((m) => m.startsWith('Presentación · 127.0.0.1')).length === 1 &&
+      docsView.kinds.some((k) => k.startsWith('Presentación · PowerPoint')) &&
+      docsView.kinds.filter((k) => k.startsWith('Documento PDF')).length === 5,
+    { badges: docsView.badges, meta: docsView.meta, kinds: docsView.kinds },
+  );
+  check(
+    'de los que el navegador ya pidió sabe además cuánto pesan',
+    docsView.meta.filter((m) => /^127\.0\.0\.1:\d+ · 391 KB$/.test(m)).length === 2,
+    docsView.meta,
+  );
+  check('ofrece bajarlos todos de una vez', docsView.bar && docsView.summary === '6 documentos' && docsView.all === 'Descargar todos', docsView);
+  check(
+    'sin ayudante lo dice ahí mismo y no deja pulsar',
+    docsView.helper.includes('Falta el ayudante local') && docsView.disabled.every(Boolean) && docsView.folder === true,
+    docsView,
+  );
+  const docsDiagnostic = await poll(async () => {
+    const text = await docsPopup.evaluate('document.querySelector("#diagnostic").textContent');
+    return text.includes('Frames inspeccionados') && text.includes('Documentos: 6') ? text : null;
+  }, 'el diagnóstico con los documentos');
+  check('el diagnóstico cuenta los documentos aparte de los vídeos', docsDiagnostic.includes('Candidatos: 0') && docsDiagnostic.includes('Documentos: 6'), docsDiagnostic);
+  check(
+    'dice su tipo y de dónde salieron, sin el texto de los enlaces',
+    /- PDF · visto en red · http:\/\/127\.0\.0\.1:\d+\/media\/docs\/esquema\.pdf/.test(docsDiagnostic) &&
+      /- PPTX · visto en el DOM · /.test(docsDiagnostic) &&
+      !docsDiagnostic.includes('Apuntes del tema') &&
+      !docsDiagnostic.includes('Guia del curso'),
+    docsDiagnostic,
+  );
+  if (shots) await docsPopup.screenshot(join(shots, `popup-docs-${browser.name}.png`));
+  await docsPopup.close();
+  await docsPage.close();
+
+  // ---------------------------------------------------------------------------
+  section('Un PDF abierto en la pestaña');
+  const pdfUrl = `${site}/media/docs/apuntes.pdf`;
+  const pdfPage = await browser.open(pdfUrl);
+  const pdf = await waitFor(pdfUrl, 'el PDF que se está viendo', (s) => byKind(s, 'doc').length === 1).catch((err) => ({ error: err.message }));
+  {
+    const [only] = pdf.state ? byKind(pdf.state, 'doc') : [];
+    check('lo reconoce por lo que contestó el servidor', only?.source === 'network' && only.format === 'pdf' && only.frameId === 0, pdf.error ?? only);
+    check('y el contador marca 1', pdf.badge === '1', pdf.badge);
+  }
+  await pdfPage.close();
+
+  // ---------------------------------------------------------------------------
+  section('Película con dos pistas de audio');
+  const multiUrl = `${site}/multi.html`;
+  const multiPage = await browser.open(multiUrl);
+  const multi = await waitFor(multiUrl, 'la película con sus idiomas', (s) => byKind(s, 'hls')[0]?.manifest?.audioLangs);
+  // Las listas de audio y de vídeo se piden después de la maestra: tienen que quedar dentro de ella.
+  await new Promise((done) => setTimeout(done, 800));
+  const movieState = (await tabInfo(multiUrl)).state;
+  {
+    const [movie] = byKind(movieState, 'hls');
+    check(
+      'queda un solo vídeo: las listas de audio son parte de él',
+      movieState.candidates.length === 1 && movie.url.endsWith('/multi/master.m3u8'),
+      movieState.candidates.map((c) => c.url),
+    );
+    check('lee los idiomas del audio', String(movie.manifest.audioLangs) === 'es,en', movie.manifest);
+  }
+  const multiPopup = await browser.open(browser.extensionUrl(`popup.html?tab=${multi.tabId}`));
+  const langKeys = () =>
+    multiPopup.evaluate(
+      `[...document.querySelectorAll('.candidate[data-kind="hls"] .lang')].map((k) => [k.textContent, k.dataset.lang, k.getAttribute('aria-pressed')])`,
+    );
+  const offered = await poll(async () => {
+    const keys = await langKeys();
+    return keys.length === 2 ? keys : null;
+  }, 'las teclas de idioma');
+  check(
+    'el popup ofrece elegir el idioma, sin ninguno marcado mientras no haya preferencia',
+    JSON.stringify(offered) === JSON.stringify([['Español', 'es', 'false'], ['Inglés', 'en', 'false']]),
+    offered,
+  );
+  await multiPopup.evaluate(`(() => { document.querySelector('.candidate[data-kind="hls"] .lang[data-lang="en"]').click(); return true; })()`);
+  const pickedLang = await langKeys();
+  check('al pulsar un idioma queda marcado solo ese', String(pickedLang.map((k) => k[2])) === 'false,true', pickedLang);
+  if (shots) await multiPopup.screenshot(join(shots, `popup-languages-${browser.name}.png`));
+  await multiPopup.close();
+  await multiPage.close();
+
+  // ---------------------------------------------------------------------------
   section('Limpieza al cerrar pestañas');
   const leftovers = await poll(async () => {
     const keys = await control.evaluate(`${API}.storage.session.get(null).then((all) => Object.keys(all))`);
-    const gone = [index.tabId, embed.tabId, drm.tabId, mse.tabId].every((id) => !keys.includes(`tab:${id}`));
+    const gone = [index.tabId, embed.tabId, drm.tabId, mse.tabId, docs.tabId, multi.tabId].every((id) => !keys.includes(`tab:${id}`));
     return gone ? { keys } : null;
   }, 'que se borre el estado de las pestañas cerradas').catch((err) => ({ error: err.message }));
   check('no queda estado de pestañas cerradas', !leftovers.error, leftovers);
@@ -311,19 +488,23 @@ async function run(browser, site) {
   return summary();
 }
 
-const { server, url: site } = await startServer(0);
+const { server, url: site, requests } = await startServer(0);
 const results = {};
 for (const name of targets) {
   console.log(`\n══════ ${name} ══════`);
+  // Carpeta personal desechable: aquí no hay ayudante instalado, y la prueba no ve el del equipo.
+  const home = mkdtempSync(join(process.env.OFFLOADER_TEST_TMP ?? tmpdir(), 'offloader-home-'));
+  const env = { HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local/share'), XDG_CACHE_HOME: join(home, '.cache') };
   let browser;
   try {
-    browser = await LAUNCHERS[name]();
-    results[name] = await run(browser, site);
+    browser = await LAUNCHERS[name]({ prepare: () => env });
+    results[name] = await run(browser, site, requests);
   } catch (err) {
     results[name] = false;
     console.error(`\nFALLO en ${name}: ${err.message}`);
   } finally {
     await browser?.close().catch(() => {});
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 }
 server.close();

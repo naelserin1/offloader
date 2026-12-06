@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Ayudante local de Offloader (native messaging host).
 
-La extensión le manda por stdin qué descargar y él lanza yt-dlp. Solo usa la
-librería estándar y funciona en Linux, macOS y Windows (Python 3.9 o posterior).
+La extensión le manda por stdin qué descargar y él lanza yt-dlp (para vídeo) o
+se baja el archivo él mismo (para documentos). Solo usa la librería estándar y
+funciona en Linux, macOS y Windows (Python 3.9 o posterior).
 
 Reglas que este archivo no debe romper (ver CLAUDE.md):
   - Nunca se lanza una shell: los procesos van con lista de argumentos y `--`
@@ -10,11 +11,17 @@ Reglas que este archivo no debe romper (ver CLAUDE.md):
   - Todo lo que llega de la extensión se valida antes de usarse.
   - Las cookies se escriben en un archivo temporal 0600 y se borran al acabar.
     No se registran en ningún sitio.
-  - La carpeta de destino la decide la configuración local, nunca la extensión.
+  - La carpeta de destino vive en la configuración local. La extensión puede
+    pedir cambiarla, pero quien la elige es el usuario (en un diálogo del sistema
+    o escribiendo la ruta) y aquí se valida: ni carpetas ocultas ni del sistema.
+  - Lo que habla con Internet corre en un proceso aparte y, en Linux, aislado:
+    yt-dlp, ffmpeg y la descarga de documentos (`--fetch`).
 
 A mano:
   offloader_host.py --check     dice qué ha encontrado en este equipo
   offloader_host.py --version
+
+Los modos `--fetch` y `--pick` son internos: los lanza este mismo script.
 """
 
 from __future__ import annotations
@@ -33,7 +40,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 HOST_NAME = "com.offloader.host"
 ALLOWED_CALLERS = (
     "offloader@offloader.local",  # Firefox y derivados
@@ -41,7 +48,7 @@ ALLOWED_CALLERS = (
 )
 # Lo que este ayudante sabe hacer además de bajar vídeo. La extensión lo mira
 # antes de pedirlo: uno antiguo no lo anuncia y ella no se lo pide.
-FEATURES = ("audio", "container", "subtitles")
+FEATURES = ("audio", "container", "subtitles", "folder", "documents", "audiolang", "queue")
 
 IS_WINDOWS = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
@@ -57,7 +64,18 @@ MAX_HEADER_LENGTH = 4096
 MAX_COOKIES = 300
 MAX_NAME_BYTES = 180
 MAX_ACTIVE_DOWNLOADS = 3
+# Las que esperan turno cuando la extensión pide ponerlas en cola.
+MAX_QUEUED_DOWNLOADS = 40
 MAX_SUB_LANGS = 6
+MAX_AUDIO_LANGS = 4
+MAX_PATH_LENGTH = 1024
+MAX_RECENT_DIRS = 5
+# Un documento más grande que esto no es un documento.
+MAX_DOCUMENT_BYTES = 4 * 1024 * 1024 * 1024
+MAX_REDIRECTS = 10
+FETCH_TIMEOUT = 30
+# Lo que se espera a que el usuario elija carpeta en el diálogo del sistema.
+PICK_TIMEOUT = 600
 PROGRESS_INTERVAL = 0.3
 HEARTBEAT_INTERVAL = 2.0
 PROBE_TIMEOUT = 30
@@ -66,6 +84,28 @@ ALLOWED_HEADERS = {"referer": "Referer", "origin": "Origin"}
 MIN_HEIGHT, MAX_HEIGHT = 100, 4320
 AUDIO_FORMATS = ("mp3", "m4a", "opus")
 CONTAINERS = ("mp4", "mkv")
+
+# Documentos que se bajan tal cual, y cómo empieza de verdad cada uno. Lo que el
+# sitio devuelva tiene que empezar así: una página de inicio de sesión guardada
+# como "apuntes.pdf" no le sirve a nadie. Sin formatos con macros ni ejecutables.
+ZIP_MAGIC = b"PK\x03\x04"
+OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+DOCUMENT_FORMATS: dict[str, bytes] = {
+    "pdf": b"%PDF-",
+    **{ext: ZIP_MAGIC for ext in ("pptx", "ppsx", "docx", "xlsx", "odp", "odt", "ods", "key")},
+    **{ext: OLE_MAGIC for ext in ("ppt", "pps", "doc", "xls")},
+}
+
+# Idiomas que algunos sitios escriben con tres letras ("spa" por "es").
+LANGUAGE_ALIASES = {
+    "es": ("spa",), "en": ("eng",), "fr": ("fra", "fre"), "de": ("deu", "ger"), "it": ("ita",),
+    "pt": ("por",), "ca": ("cat",), "gl": ("glg",), "eu": ("eus", "baq"), "ja": ("jpn",),
+    "ko": ("kor",), "zh": ("zho", "chi"), "ru": ("rus",), "ar": ("ara",), "nl": ("nld", "dut"),
+}  # fmt: skip
+
+# Carpeta de trabajo de una descarga, dentro de la de destino: `.offloader-<pid>-…`.
+WORK_PREFIX = ".offloader-"
+WORK_DIR_RE = re.compile(r"^\.offloader-(\d+)-")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 SUB_LANG_RE = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
@@ -121,11 +161,11 @@ def crypto_available() -> bool:
     return any(importlib.util.find_spec(name) is not None for name in ("Cryptodome", "Crypto"))
 
 
-def explain_failure(last_error: str | None, code: int, needs_crypto: bool) -> str:
-    """Mensaje para el usuario cuando yt-dlp termina mal."""
+def explain_failure(last_error: str | None, code: int, needs_crypto: bool, tool: str = "yt-dlp") -> str:
+    """Mensaje para el usuario cuando la descarga termina mal."""
     if needs_crypto:
         return crypto_hint()
-    return (last_error or f"yt-dlp terminó con código {code}")[:600]
+    return (last_error or f"{tool} terminó con código {code}")[:600]
 
 
 # --- Configuración ----------------------------------------------------------
@@ -229,14 +269,129 @@ def load_config() -> dict:
         return which(name)
 
     out_dir = data.get("outDir")
+    recent = data.get("recentDirs")
     return {
         "outDir": Path(out_dir).expanduser() if isinstance(out_dir, str) and out_dir else default_out_dir(),
+        # Carpetas de destino anteriores, de la más reciente a la más antigua.
+        "recentDirs": [Path(item) for item in recent if isinstance(item, str) and os.path.isabs(item)][:MAX_RECENT_DIRS]
+        if isinstance(recent, list)
+        else [],
         "ytDlp": tool("ytDlp", "yt-dlp"),
         "ffmpeg": tool("ffmpeg", "ffmpeg"),
         "bwrap": None if IS_WINDOWS or IS_MAC else tool("bwrap", "bwrap"),
         # El aislamiento se usa siempre que se pueda; "sandbox": false en la configuración lo apaga.
         "sandbox": data.get("sandbox") is not False,
     }
+
+
+def save_folder(out_dir: Path, recent: list[Path]) -> None:
+    """Apunta la carpeta de destino en la configuración, sin tocar lo demás que haya en ella."""
+    path = config_path()
+    data: dict = {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    except (OSError, ValueError):
+        pass
+    data["outDir"] = str(out_dir)
+    data["recentDirs"] = [str(item) for item in recent]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Se escribe aparte y se cambia de golpe: un corte a medias no deja la configuración rota.
+    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(temp, path)
+
+
+def free_bytes(folder: Path) -> int | None:
+    """Espacio libre donde está (o estará) esa carpeta."""
+    probe = folder
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        return int(shutil.disk_usage(probe).free)
+    except OSError:
+        return None
+
+
+# --- Carpeta de destino -------------------------------------------------------
+
+# Carpetas del sistema en Linux: ahí no se guarda nada, aunque se pudiera escribir.
+SYSTEM_ROOTS = frozenset(
+    ["bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libx32", "proc", "root", "sbin", "sys", "usr",
+     "var", "opt", "snap", "nix", "tmp"]
+)  # fmt: skip
+
+
+def is_within(path: Path, root: Path) -> bool:
+    """¿`path` es `root` o está dentro? Sin distinguir mayúsculas donde el sistema no lo hace."""
+    a, b = os.path.normcase(str(path)), os.path.normcase(str(root))
+    return a == b or a.startswith(b.rstrip("\\/") + os.sep)
+
+
+def folder_example() -> str:
+    if IS_WINDOWS:
+        return r"C:\Users\tu-usuario\Videos"
+    return "/Users/tu-usuario/Movies" if IS_MAC else "/home/tu-usuario/Vídeos"
+
+
+def check_folder(value: object) -> Path:
+    """Una carpeta de destino pedida desde la extensión → ruta real, o `Invalid`.
+
+    Quien la elige es el usuario (en el diálogo del sistema o escribiéndola), pero
+    el aviso llega por la extensión, así que solo se acepta una carpeta corriente:
+    nada oculto, que es donde viven la configuración y los arranques automáticos
+    de los programas, y nada del sistema. No toca el disco.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise Invalid("Falta la ruta de la carpeta")
+    text = value.strip()
+    if len(text) > MAX_PATH_LENGTH or CONTROL_RE.search(text):
+        raise Invalid("Esa ruta no es válida")
+    typed = Path(os.path.expanduser(text))
+    if not typed.is_absolute():
+        raise Invalid(f"Escribe la ruta completa de la carpeta, por ejemplo {folder_example()}")
+    # Sin enlaces simbólicos ni «..»: se juzga la carpeta a la que de verdad se llega.
+    folder = Path(os.path.realpath(typed))
+    home = Path(os.path.realpath(Path.home()))
+    inside_home = is_within(folder, home)
+    below = folder.parts[len(home.parts) :] if inside_home else folder.parts[1:]
+    if any(part.startswith(".") for part in below):
+        raise Invalid("No se puede guardar en una carpeta oculta: elige una normal")
+
+    system = Invalid("Esa carpeta es del sistema: elige una tuya (Vídeos, Documentos, un disco externo…)")
+    if IS_WINDOWS:
+        names = ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA")
+        for name in names:
+            root = os.environ.get(name)
+            if root and is_within(folder, Path(os.path.realpath(root))):
+                raise system
+    elif IS_MAC:
+        if inside_home:
+            if is_within(folder, home / "Library"):
+                raise system
+        elif not (len(folder.parts) > 2 and folder.parts[1] == "Volumes"):
+            raise system
+    elif not inside_home:
+        top = folder.parts[1] if len(folder.parts) > 1 else ""
+        on_media = len(folder.parts) > 3 and folder.parts[1:3] == ("run", "media")
+        if not on_media and (not top or top in SYSTEM_ROOTS or top == "run"):
+            raise system
+    return folder
+
+
+def prepare_folder(value: object) -> Path:
+    """Valida la carpeta, la crea si no existe y comprueba que se puede escribir en ella."""
+    folder = check_folder(value)
+    if folder.exists() and not folder.is_dir():
+        raise Invalid("Eso es un archivo, no una carpeta")
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise Invalid(f"No se pudo crear la carpeta: {error.strerror or error}") from error
+    if not os.access(folder, os.W_OK | os.X_OK):
+        raise Invalid("No tienes permiso para escribir en esa carpeta")
+    return folder
 
 
 # --- Validación -------------------------------------------------------------
@@ -316,28 +471,73 @@ def glob_escape(text: str) -> str:
 PARTIAL_RE = re.compile(r"\.(part|ytdl)$|\.part-Frag\d+$")
 
 
-def cleanup_leftovers(out_dir: Path, stem: str, everything: bool) -> int:
-    """Borra lo que una descarga dejó a medias.
+def make_work_dir(out_dir: Path) -> Path:
+    """Carpeta de trabajo de una descarga, dentro de la de destino.
 
-    El nombre se apartó para esta descarga y no existía antes, así que todo lo que
-    empiece por él es suyo. Cancelada, se borra todo; si falló, solo los trozos
-    (`.part`, `.ytdl`): un archivo entero puede seguir sirviendo.
+    Ahí escribe yt-dlp y es lo único que el aislamiento le deja tocar: de la
+    carpeta que eligió el usuario no ve nada más. En el destino solo aparece el
+    archivo terminado, que se mueve de un golpe por estar en el mismo disco.
     """
+    work = Path(tempfile.mkdtemp(prefix=f"{WORK_PREFIX}{os.getpid()}-", dir=out_dir))  # 0700
+    if IS_WINDOWS:
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetFileAttributesW(str(work), 0x2)  # oculta: en Windows el punto no basta
+        except (OSError, AttributeError):
+            pass
+    return work
+
+
+def purge_work(out_dir: Path) -> int:
+    """Borra las carpetas de trabajo que dejó un ayudante que murió sin limpiar."""
     removed = 0
     try:
-        leftovers = list(out_dir.glob(glob_escape(stem) + ".*"))
+        entries = list(out_dir.iterdir())
     except OSError:
         return 0
-    for leftover in leftovers:
-        if not everything and not PARTIAL_RE.search(leftover.name):
+    for entry in entries:
+        match = WORK_DIR_RE.match(entry.name)
+        if not match or not entry.is_dir() or entry.is_symlink():
             continue
-        try:
-            if leftover.is_file():
-                leftover.unlink()
-                removed += 1
-        except OSError:
-            pass
+        pid = int(match.group(1))
+        if pid == os.getpid() or process_alive(pid):
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+        removed += 1
     return removed
+
+
+def finished_files(work: Path) -> list[Path]:
+    """Archivos enteros que hay en la carpeta de trabajo: todo menos los trozos a medias."""
+    try:
+        return sorted(path for path in work.iterdir() if path.is_file() and not PARTIAL_RE.search(path.name))
+    except OSError:
+        return []
+
+
+def place(source: Path, out_dir: Path, stem: str) -> Path:
+    """Mueve un archivo terminado a la carpeta de destino sin pisar nada.
+
+    `stem` es el nombre apartado para esta descarga; del archivo se conserva lo
+    que venga detrás (la extensión, o `.es.vtt`).
+    """
+    tail = source.name[len(stem) :] if source.name.startswith(stem) else source.suffix
+    target = out_dir / (stem + tail)
+    counter = 2
+    while target.exists():
+        target = out_dir / f"{stem} ({counter}){tail}"
+        counter += 1
+    for attempt in range(5):
+        try:
+            os.replace(source, target)
+            return target
+        except PermissionError:
+            # En Windows, un antivirus puede tener el archivo abierto un instante.
+            if attempt == 4:
+                raise
+            time.sleep(0.4)
+    return target
 
 
 def netscape_cookies(cookies: object) -> str:
@@ -378,11 +578,60 @@ def netscape_cookies(cookies: object) -> str:
     return "\n".join(lines) + "\n"
 
 
-def format_selector(max_height: object) -> str:
+def audio_langs(value: object) -> list[str]:
+    """Idiomas de audio preferidos ("es", "en-US"), en orden y sin repetir."""
+    langs: list[str] = []
+    if not isinstance(value, list):
+        return langs
+    for item in value:
+        if isinstance(item, str) and SUB_LANG_RE.match(item) and item not in langs:
+            langs.append(item)
+    return langs[:MAX_AUDIO_LANGS]
+
+
+def language_filters(langs: list[str]) -> list[str]:
+    """Filtros de yt-dlp para cada idioma pedido, con su forma de tres letras si la tiene."""
+    filters: list[str] = []
+    for lang in langs:
+        for code in (lang, *LANGUAGE_ALIASES.get(lang.lower(), ())):
+            if f"[language^={code}]" not in filters:
+                filters.append(f"[language^={code}]")
+    return filters
+
+
+def format_selector(max_height: object, langs: list[str] | tuple = ()) -> str:
+    """Qué formatos coge yt-dlp: la mejor calidad que no pase del tope y, si se
+    pide, la pista de audio en ese idioma. El idioma es una preferencia: si el
+    vídeo no la trae, se baja con el audio que haya."""
     # bool es subclase de int en Python: se descarta aparte.
-    if isinstance(max_height, int) and not isinstance(max_height, bool) and MIN_HEIGHT <= max_height <= MAX_HEIGHT:
-        return f"bv*[height<=?{max_height}]+ba/b[height<=?{max_height}]/bv*+ba/b"
-    return "bv*+ba/b"
+    capped = isinstance(max_height, int) and not isinstance(max_height, bool) and MIN_HEIGHT <= max_height <= MAX_HEIGHT
+    cap = f"[height<=?{max_height}]" if capped else ""
+    choices = [f"bv*{cap}+ba{wanted}" for wanted in language_filters(list(langs))]
+    choices += [f"bv*{cap}+ba", f"b{cap}"] if capped else []
+    choices += ["bv*+ba", "b"]
+    return "/".join(choices)
+
+
+def audio_selector(langs: list[str] | tuple = ()) -> str:
+    return "/".join([f"ba{wanted}" for wanted in language_filters(list(langs))] + [AUDIO_SELECTOR])
+
+
+def document_format(job: dict) -> str | None:
+    """El formato del documento que se pide, o None si la petición es de vídeo."""
+    spec = job.get("document")
+    if spec is None:
+        return None
+    value = spec.get("format") if isinstance(spec, dict) else None
+    if not isinstance(value, str) or value not in DOCUMENT_FORMATS:
+        raise Invalid("Ese tipo de documento no se puede descargar")
+    return value
+
+
+def looks_like(kind: str, head: bytes) -> bool:
+    """¿Empieza como un archivo de ese tipo?"""
+    magic = DOCUMENT_FORMATS[kind]
+    # Un PDF puede traer algo de relleno antes de su cabecera.
+    return magic in head[:1024] if kind == "pdf" else head.startswith(magic)
 
 
 def job_mode(job: dict) -> str:
@@ -411,8 +660,12 @@ def subtitle_langs(value: object) -> list[str]:
     return langs[:MAX_SUB_LANGS]
 
 
-def build_command(config: dict, job: dict, cookie_file: str | None, stem: str) -> list[str]:
-    """Línea de yt-dlp para un trabajo ya validado. Siempre lista, nunca cadena."""
+def build_command(config: dict, job: dict, cookie_file: str | None, stem: str, work_dir: Path | None = None) -> list[str]:
+    """Línea de yt-dlp para un trabajo ya validado. Siempre lista, nunca cadena.
+
+    `work_dir` es donde escribe: la carpeta de trabajo de esta descarga.
+    """
+    langs = audio_langs(job.get("audioLangs"))
     command = [
         config["ytDlp"],
         "--ignore-config",
@@ -434,10 +687,10 @@ def build_command(config: dict, job: dict, cookie_file: str | None, stem: str) -
     ]
     if job_mode(job) == "audio":
         # Con el códec de origen igual al pedido (AAC → m4a), yt-dlp copia sin recodificar.
-        command += ["-f", AUDIO_SELECTOR, "--extract-audio", "--audio-format", audio_format(job), "--audio-quality", "2"]
+        command += ["-f", audio_selector(langs), "--extract-audio", "--audio-format", audio_format(job), "--audio-quality", "2"]
     else:
         box = container(job)
-        command += ["-f", format_selector(job.get("maxHeight")), "--merge-output-format", box]
+        command += ["-f", format_selector(job.get("maxHeight"), langs), "--merge-output-format", box]
         if box == "mkv":
             # MKV admite cualquier códec, así que se puede pedir siempre; con MP4
             # solo se une, porque reempaquetar un códec que no cabe haría fallar la descarga.
@@ -456,7 +709,7 @@ def build_command(config: dict, job: dict, cookie_file: str | None, stem: str) -
         "--concurrent-fragments",
         "4",
         "--paths",
-        str(config["outDir"]),
+        str(work_dir if work_dir is not None else config["outDir"]),
         "--output",
         stem + ".%(ext)s",
     ]
@@ -768,8 +1021,10 @@ def sandbox_command(
 
     Dentro ven el sistema en solo lectura, no ven la carpeta personal ni la de
     ejecución (claves SSH, perfiles del navegador, sockets de sesión) y solo
-    pueden escribir en la carpeta de destino. Si este ayudante muere, mueren.
-    Sin `out_dir` no pueden escribir en ningún sitio: así se le pregunta la versión.
+    pueden escribir en `out_dir`, que es la carpeta de trabajo de la descarga:
+    de la carpeta de destino del usuario no ven nada más. Si este ayudante
+    muere, mueren. Sin `out_dir` no pueden escribir en ningún sitio: así se le
+    pregunta la versión.
     `visible` es lo que se destapa de la carpeta personal, en solo lectura: los
     propios programas, si están instalados ahí (ver `home_visible`).
     """
@@ -925,15 +1180,634 @@ def reveal_command(target: Path) -> list[str] | None:
     return [opener, str(folder)] if opener else None
 
 
+# --- Turnos -------------------------------------------------------------------
+
+
+class Slots:
+    """Turnos de descarga: como mucho `limit` a la vez; las demás esperan por orden de llegada."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.active = 0
+        self.waiting: list[object] = []
+        self._cond = threading.Condition()
+
+    def acquire(self, ticket: object, cancelled, on_wait=None) -> bool:
+        """Espera el turno. Devuelve False si la descarga se canceló mientras esperaba."""
+        with self._cond:
+            self.waiting.append(ticket)
+            told = False
+            try:
+                while not (self.active < self.limit and self.waiting[0] is ticket):
+                    if cancelled():
+                        return False
+                    if on_wait and not told:
+                        told = True
+                        on_wait()
+                    self._cond.wait(timeout=0.5)
+                if cancelled():
+                    return False
+                self.active += 1
+                return True
+            finally:
+                self.waiting.remove(ticket)
+                self._cond.notify_all()
+
+    def release(self) -> None:
+        with self._cond:
+            self.active = max(0, self.active - 1)
+            self._cond.notify_all()
+
+
+# --- Documentos ---------------------------------------------------------------
+#
+# Un documento (PDF, presentación…) no lo baja yt-dlp: lo baja este mismo script
+# en un proceso aparte (`--fetch`), que en Linux corre dentro del mismo sandbox
+# que yt-dlp. Así el ayudante, que es quien tiene la configuración y las cookies
+# en memoria, sigue sin hablar nunca con Internet.
+
+HTML_INSTEAD = (
+    "El sitio respondió con una página web en vez del documento. "
+    "Puede que no permita descargarlo o que haga falta iniciar sesión."
+)
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+class FetchError(Exception):
+    """La descarga de un documento falló, con un mensaje para el usuario."""
+
+
+def cookie_entries(path: object) -> list[dict]:
+    """Lee el archivo de cookies que escribe `netscape_cookies`."""
+    entries: list[dict] = []
+    if not isinstance(path, str) or not path:
+        return entries
+    with open(path, encoding="utf-8") as handle:
+        for raw in handle:
+            line = raw.rstrip("\r\n")
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_") :]
+            elif not line or line.startswith("#"):
+                continue
+            fields = line.split("\t")
+            if len(fields) != 7:
+                continue
+            domain, subdomains, cookie_path, secure, expires, name, value = fields
+            entries.append(
+                {
+                    "domain": domain.lstrip(".").lower(),
+                    "hostOnly": subdomains != "TRUE",
+                    "path": cookie_path or "/",
+                    "secure": secure == "TRUE",
+                    "expires": int(expires) if expires.isdigit() else 0,
+                    "name": name,
+                    "value": value,
+                }
+            )
+    return entries
+
+
+def _url_host(url: str) -> tuple[str, str, str]:
+    """(esquema, host en minúsculas, ruta) de una URL."""
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    return parts.scheme.lower(), (parts.hostname or "").lower(), parts.path or "/"
+
+
+def _domain_matches(host: str, domain: str, host_only: bool) -> bool:
+    if host == domain:
+        return True
+    # Una IP no tiene subdominios.
+    is_ip = bool(re.match(r"^[\d.]+$", host)) or ":" in host
+    return not host_only and not is_ip and host.endswith("." + domain)
+
+
+def cookie_header(entries: list[dict], url: str, now: float) -> str | None:
+    """La cabecera `Cookie` para esa dirección, con las reglas de un navegador:
+    dominio, ruta, `Secure` y caducidad. Se calcula en cada salto de una
+    redirección: una cookie nunca acompaña a una dirección que no es la suya."""
+    scheme, host, path = _url_host(url)
+    secure_ok = scheme == "https" or host in LOCAL_HOSTS
+    chosen = []
+    for cookie in entries:
+        if cookie["expires"] and cookie["expires"] < now:
+            continue
+        if cookie["secure"] and not secure_ok:
+            continue
+        if not _domain_matches(host, cookie["domain"], cookie["hostOnly"]):
+            continue
+        base = cookie["path"]
+        if not (path == base or path.startswith(base if base.endswith("/") else base + "/")):
+            continue
+        chosen.append(cookie)
+    chosen.sort(key=lambda cookie: -len(cookie["path"]))
+    return "; ".join(f"{cookie['name']}={cookie['value']}" for cookie in chosen) or None
+
+
+def remember_cookies(entries: list[dict], url: str, headers: list[str]) -> None:
+    """Apunta las cookies que pone una respuesta (`Set-Cookie`), para el salto siguiente.
+
+    Algunos sitios dan el permiso de descarga así, en mitad de una redirección.
+    Un sitio solo puede poner cookies para sí mismo o para un dominio suyo.
+    """
+    _scheme, host, path = _url_host(url)
+    for raw in headers:
+        pieces = [piece.strip() for piece in raw.split(";")]
+        name, separator, value = pieces[0].partition("=")
+        name = name.strip()
+        if not separator or not name or CONTROL_RE.search(pieces[0]):
+            continue
+        attributes = {}
+        for piece in pieces[1:]:
+            key, _sep, attribute = piece.partition("=")
+            attributes[key.strip().lower()] = attribute.strip()
+        domain = attributes.get("domain", "").lstrip(".").lower()
+        if domain and not _domain_matches(host, domain, False):
+            continue
+        cookie_path = attributes.get("path", "")
+        if not cookie_path.startswith("/"):
+            cookie_path = path[: path.rfind("/")] or "/"
+        entry = {
+            "domain": domain or host,
+            "hostOnly": not domain,
+            "path": cookie_path,
+            "secure": "secure" in attributes,
+            "expires": 0,
+            "name": name,
+            "value": value.strip(),
+        }
+        same = lambda old: (old["name"], old["domain"], old["path"]) == (entry["name"], entry["domain"], entry["path"])  # noqa: E731
+        entries[:] = [old for old in entries if not same(old)]
+        age = attributes.get("max-age", "")
+        if not (age.lstrip("-").isdigit() and int(age) <= 0):
+            entries.append(entry)
+
+
+def http_error_text(code: int) -> str:
+    if code in (401, 403):
+        return (
+            f"El sitio no deja descargar este documento (HTTP {code}). "
+            "Puede que haga falta iniciar sesión o que no permita descargarlo."
+        )
+    if code in (404, 410):
+        return f"El documento ya no está en esa dirección (HTTP {code})."
+    return f"El sitio respondió con un error (HTTP {code})."
+
+
+def fetch_document(spec: dict, report) -> str:
+    """Baja el documento que describe `spec` y devuelve la ruta donde quedó.
+
+    Sigue las redirecciones a mano, solo a direcciones http(s), y comprueba que
+    lo que llega es de verdad un archivo del tipo pedido antes de darlo por bueno.
+    """
+    import ssl
+    import urllib.error
+    import urllib.request
+    from urllib.parse import urljoin
+
+    try:
+        url = validate_url(spec.get("url"))
+        kind = spec.get("format")
+        if kind not in DOCUMENT_FORMATS or not isinstance(spec.get("dest"), str):
+            raise Invalid("Petición incompleta")
+    except Invalid as error:
+        raise FetchError(str(error)) from error
+    dest = Path(spec["dest"])
+    headers = spec.get("headers") if isinstance(spec.get("headers"), dict) else {}
+    entries = cookie_entries(spec.get("cookies"))
+
+    # Sin el manejador de redirecciones ni los de ftp:, file: o data: que trae el
+    # abridor por defecto: cada salto pasa otra vez por `validate_url`.
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+
+    response = None
+    for _hop in range(MAX_REDIRECTS + 1):
+        request = urllib.request.Request(url, method="GET")
+        request.add_header("Accept", "*/*")
+        request.add_header("Accept-Encoding", "identity")
+        user_agent = clean_header_value(headers.get("userAgent"))
+        if user_agent:
+            request.add_header("User-Agent", user_agent)
+        referer = clean_header_value(headers.get("referer"))
+        if referer:
+            request.add_header("Referer", referer)
+        cookie = cookie_header(entries, url, time.time())
+        if cookie:
+            request.add_header("Cookie", cookie)
+        try:
+            response = opener.open(request, timeout=FETCH_TIMEOUT)
+        except urllib.error.HTTPError as error:
+            location = error.headers.get("Location")
+            remember_cookies(entries, url, error.headers.get_all("Set-Cookie") or [])
+            error.close()
+            if error.code in (301, 302, 303, 307, 308) and location:
+                try:
+                    url = validate_url(urljoin(url, location.strip()))
+                except Invalid as invalid:
+                    raise FetchError("El sitio redirige a una dirección que no se puede descargar.") from invalid
+                continue
+            raise FetchError(http_error_text(error.code)) from error
+        except ssl.SSLError as error:
+            hint = " Si tu Python es el de python.org, ejecuta su «Install Certificates.command»." if IS_MAC else ""
+            raise FetchError(f"No se pudo comprobar el certificado del sitio.{hint}") from error
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            reason = getattr(error, "reason", None) or error
+            if isinstance(reason, ssl.SSLError):
+                hint = " Si tu Python es el de python.org, ejecuta su «Install Certificates.command»." if IS_MAC else ""
+                raise FetchError(f"No se pudo comprobar el certificado del sitio.{hint}") from error
+            raise FetchError(f"No se pudo conectar con el sitio ({reason}).") from error
+        break
+    else:
+        raise FetchError("El sitio redirige demasiadas veces.")
+
+    assert response is not None
+    part = dest.with_name(dest.name + ".part")
+    try:
+        with response:
+            content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if content_type in ("text/html", "application/xhtml+xml"):
+                raise FetchError(HTML_INSTEAD)
+            length = (response.headers.get("Content-Length") or "").strip()
+            total = int(length) if length.isdigit() else None
+            if total is not None and total > MAX_DOCUMENT_BYTES:
+                raise FetchError("Ese archivo es demasiado grande para ser un documento.")
+            done = 0
+            checked = False
+            pending = b""
+            with open(part, "wb") as out:
+                while True:
+                    chunk = response.read1(64 * 1024)
+                    if not checked:
+                        # Lo primero que llega dice si es de verdad lo que se pidió.
+                        pending += chunk
+                        if chunk and len(pending) < 1024:
+                            continue
+                        if not looks_like(kind, pending):
+                            raise FetchError(
+                                HTML_INSTEAD
+                                if pending.lstrip()[:1] == b"<"
+                                else f"Lo que devolvió el sitio no es un archivo {kind.upper()}."
+                            )
+                        checked = True
+                        chunk, pending = pending, b""
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    done += len(chunk)
+                    if done > MAX_DOCUMENT_BYTES:
+                        raise FetchError("Ese archivo es demasiado grande para ser un documento.")
+                    report(done, total)
+            if total is not None and done < total:
+                raise FetchError("La descarga se cortó antes de terminar.")
+        os.replace(part, dest)
+    except OSError as error:
+        raise FetchError(f"La descarga se cortó ({error.strerror or error}).") from error
+    finally:
+        try:
+            part.unlink()
+        except OSError:
+            pass
+    return str(dest)
+
+
+def fetch_main() -> int:
+    """`--fetch`: baja un documento. Lo lanza este mismo ayudante.
+
+    La petición llega por la entrada estándar (la dirección no queda a la vista
+    en la lista de procesos) y el progreso sale con las mismas líneas que da
+    yt-dlp, para que quien lo sigue no tenga que distinguir.
+    """
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+    except (AttributeError, ValueError):
+        pass
+    started = time.monotonic()
+    last = [0.0]
+
+    def report(done: int, total: int | None) -> None:
+        now = time.monotonic()
+        if now - last[0] < 0.2 and done != total:
+            return
+        last[0] = now
+        speed = done / max(now - started, 0.001)
+        eta = (total - done) / speed if total and speed > 0 else "NA"
+        print(f"{PROGRESS_PREFIX}downloading|{done}|{total if total else 'NA'}|NA|{speed:.0f}|{eta}|NA|NA|doc", flush=True)
+
+    try:
+        spec = json.loads(sys.stdin.buffer.read(MAX_MESSAGE_BYTES).decode("utf-8"))
+        if not isinstance(spec, dict):
+            raise ValueError("no es un objeto")
+        path = fetch_document(spec, report)
+    except FetchError as error:
+        print(f"ERROR: {error}", flush=True)
+        return 1
+    except (ValueError, UnicodeDecodeError):
+        print("ERROR: Petición ilegible", flush=True)
+        return 1
+    print(FILE_PREFIX + path, flush=True)
+    return 0
+
+
+SYSTEM_PYTHONS = ("/usr/bin/python3", "/usr/local/bin/python3", "/bin/python3")
+NO_FETCH_HINT = (
+    "Para descargar documentos de forma aislada hace falta un Python del sistema (/usr/bin/python3), "
+    "y el del ayudante está en tu carpeta personal."
+)
+
+
+def own_script() -> str:
+    return os.path.abspath(__file__)
+
+
+def fetch_runner(config: dict) -> tuple[list[str], list[str]] | None:
+    """Con qué se lanza `--fetch`: (orden, lo que el aislamiento tiene que dejar ver).
+
+    Dentro del sandbox la carpeta personal está tapada: el script se destapa en
+    solo lectura (es este mismo archivo) y, si el Python que lo ejecuta vive ahí
+    (pyenv, mise…), se usa el del sistema. Sin ninguno, None.
+    """
+    script = own_script()
+    python = sys.executable or ""
+    if not config.get("sandboxed"):
+        return ([python, "-I", script, "--fetch"], []) if python else None
+    if not python or under_home(python) or under_home(os.path.realpath(python)):
+        python = next((path for path in SYSTEM_PYTHONS if os.path.isfile(path) and os.access(path, os.X_OK)), "")
+    if not python:
+        return None
+    visible = [script]
+    real = os.path.realpath(script)
+    if real != script:
+        visible.append(real)
+    return [python, "-I", script, "--fetch"], visible
+
+
+# --- Diálogo para elegir carpeta ------------------------------------------------
+#
+# Una extensión no puede abrir el selector de carpetas del sistema: lo abre el
+# ayudante. La ruta sale de lo que el usuario elige con sus manos, y aun así
+# pasa por `check_folder` como cualquier otra.
+
+PICK_TITLE = "Elige dónde guarda Offloader las descargas"
+NO_PICKER_HINT = "En este equipo no hay con qué abrir el diálogo de carpetas. Escribe la ruta de la carpeta."
+
+OSASCRIPT_PICK = (
+    "on run argv",
+    "set startFolder to POSIX file (item 1 of argv)",
+    "set chosen to choose folder with prompt (item 2 of argv) default location startFolder",
+    "return POSIX path of chosen",
+    "end run",
+)
+
+# La carpeta inicial y el título van por variables de entorno, nunca dentro del texto de la orden.
+POWERSHELL_PICK = "; ".join(
+    [
+        "Add-Type -AssemblyName System.Windows.Forms",
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+        "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog",
+        "$dialog.Description = $env:OFFLOADER_PICK_TITLE",
+        "$dialog.ShowNewFolderButton = $true",
+        "if ($env:OFFLOADER_PICK_START -and (Test-Path -LiteralPath $env:OFFLOADER_PICK_START)) "
+        "{ $dialog.SelectedPath = $env:OFFLOADER_PICK_START }",
+        "$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }",
+        "if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) "
+        "{ [Console]::Out.Write($dialog.SelectedPath); exit 0 }",
+        "exit 1",
+    ]
+)
+
+_tk_usable: bool | None = None
+
+
+def tk_usable() -> bool:
+    """¿Se puede cargar Tk? Que exista el módulo no basta: puede faltar su biblioteca."""
+    global _tk_usable
+    if _tk_usable is None:
+        try:
+            importlib.import_module("_tkinter")
+            _tk_usable = importlib.util.find_spec("tkinter") is not None
+        except Exception:  # noqa: BLE001 - cualquier fallo al cargarlo significa que no se puede usar
+            _tk_usable = False
+    return _tk_usable
+
+
+def picker_commands(start: str) -> list[tuple[str, list[str]]]:
+    """Formas de abrir el diálogo de carpetas en este equipo, de la preferida a la última."""
+    own = [sys.executable, "-I", own_script(), "--pick"] if sys.executable else None
+    found: list[tuple[str, list[str]]] = []
+    if IS_WINDOWS:
+        if own and tk_usable():
+            found.append(("tk", own + ["tk", start]))
+        root = os.environ.get("SystemRoot") or r"C:\Windows"
+        powershell = os.path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        if os.path.isfile(powershell):
+            found.append(("powershell", [powershell, "-NoProfile", "-NonInteractive", "-STA", "-Command", POWERSHELL_PICK]))
+    elif IS_MAC:
+        if os.path.isfile("/usr/bin/osascript"):
+            script = [part for line in OSASCRIPT_PICK for part in ("-e", line)]
+            found.append(("osascript", ["/usr/bin/osascript", *script, start, PICK_TITLE]))
+        if own and tk_usable():
+            found.append(("tk", own + ["tk", start]))
+    else:
+        if own and importlib.util.find_spec("gi") is not None:
+            found.append(("portal", own + ["portal", start]))
+        kde = "kde" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+        for name in ("kdialog", "zenity", "qarma", "yad") if kde else ("zenity", "kdialog", "qarma", "yad"):
+            tool = which(name)
+            if not tool:
+                continue
+            if name == "kdialog":
+                found.append((name, [tool, "--title", PICK_TITLE, "--getexistingdirectory", start]))
+            elif name == "yad":
+                found.append((name, [tool, "--file", "--directory", "--title", PICK_TITLE, "--filename", start + os.sep]))
+            else:
+                found.append((name, [tool, "--file-selection", "--directory", "--title", PICK_TITLE, "--filename", start + os.sep]))
+        if own and tk_usable():
+            found.append(("tk", own + ["tk", start]))
+    # Para las pruebas: usar solo una de las formas.
+    only = os.environ.get("OFFLOADER_PICKER")
+    return [entry for entry in found if not only or entry[0] == only]
+
+
+def picker_outcome(name: str, code: int, out: str, err: str) -> tuple[str, str]:
+    """Lo que significa cómo terminó un diálogo: ("ok", ruta), ("cancelled", "") o ("unavailable", "")."""
+    path = out.rstrip("\r\n")
+    if code == 0:
+        return ("ok", path) if path else ("cancelled", "")
+    if name in ("portal", "tk", "powershell", "kdialog"):
+        return ("cancelled", "") if code == 1 else ("unavailable", "")
+    if name == "osascript":
+        return ("cancelled", "") if "-128" in err else ("unavailable", "")
+    # zenity y parecidos: 1 es «cancelar», pero también lo devuelven si no hay pantalla.
+    if code in (1, 5, 252) and "display" not in err.lower():
+        return "cancelled", ""
+    return "unavailable", ""
+
+
+def run_picker(start: str, heartbeat=None, holder: dict | None = None) -> tuple[str, str]:
+    """Abre el diálogo de carpetas y espera a que el usuario elija.
+
+    Prueba las formas disponibles hasta que una funciona. `heartbeat` se llama
+    cada poco mientras el diálogo sigue abierto; `holder` recibe el proceso, para
+    poder cerrarlo si el ayudante termina.
+    """
+    env = child_env()
+    env["OFFLOADER_PICK_START"] = start
+    env["OFFLOADER_PICK_TITLE"] = PICK_TITLE
+    for name, command in picker_commands(start):
+        try:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                **quiet_options(),
+            )
+        except OSError:
+            continue
+        if holder is not None:
+            holder["process"] = process
+        deadline = time.monotonic() + PICK_TIMEOUT
+        out = err = b""
+        while True:
+            try:
+                out, err = process.communicate(timeout=HEARTBEAT_INTERVAL)
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() > deadline:
+                    process.kill()
+                    process.communicate()
+                    return "cancelled", ""
+                if heartbeat:
+                    heartbeat()
+        if holder is not None:
+            holder["process"] = None
+        outcome = picker_outcome(
+            name, process.returncode, out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace")
+        )
+        if outcome[0] != "unavailable":
+            return outcome
+    return "unavailable", ""
+
+
+def pick_portal(start: str) -> tuple[int, str]:
+    """El selector de carpetas del escritorio, pedido a su portal (xdg-desktop-portal).
+
+    Devuelve (código, ruta): 0 elegida, 1 cancelado, 3 no se pudo usar.
+    """
+    try:
+        from gi.repository import Gio, GLib  # no es de la librería estándar: solo si está instalado
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        token = "offloader" + os.urandom(6).hex()
+        sender = bus.get_unique_name().lstrip(":").replace(".", "_")
+        expected = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+        loop = GLib.MainLoop()
+        result: dict = {"code": 2, "uris": []}
+
+        def on_response(_bus, _sender, _path, _interface, _signal, parameters) -> None:
+            code, values = parameters.unpack()
+            result["code"] = code
+            result["uris"] = list(values.get("uris") or [])
+            loop.quit()
+
+        def listen(path: str) -> None:
+            bus.signal_subscribe(
+                "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request", "Response",
+                path, None, Gio.DBusSignalFlags.NONE, on_response,
+            )  # fmt: skip
+
+        # Se escucha antes de pedir: la respuesta puede llegar enseguida.
+        listen(expected)
+        options = {
+            "handle_token": GLib.Variant("s", token),
+            "directory": GLib.Variant("b", True),
+            "modal": GLib.Variant("b", True),
+        }
+        if start and os.path.isdir(start):
+            options["current_folder"] = GLib.Variant("ay", os.fsencode(start) + b"\0")
+        reply = bus.call_sync(
+            "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.FileChooser", "OpenFile",
+            GLib.Variant("(ssa{sv})", ("", PICK_TITLE, options)),
+            GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, 30000, None,
+        )  # fmt: skip
+        handle = reply.unpack()[0]
+        if handle != expected:
+            listen(handle)  # portales antiguos devuelven otra ruta
+        loop.run()
+        if result["code"] == 1:
+            return 1, ""
+        if result["code"] != 0 or not result["uris"]:
+            return 3, ""
+        path = Gio.File.new_for_uri(result["uris"][0]).get_path()
+        return (0, path) if path else (3, "")
+    except Exception:  # noqa: BLE001 - sin gi, sin portal o sin sesión: se prueba otra forma
+        return 3, ""
+
+
+def pick_tk(start: str) -> tuple[int, str]:
+    """El selector de carpetas de Tk, que en Windows y macOS es el del sistema."""
+    try:
+        import tkinter
+        from tkinter import filedialog
+
+        root = tkinter.Tk()
+    except Exception:  # noqa: BLE001 - sin Tk o sin pantalla
+        return 3, ""
+    try:
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except tkinter.TclError:
+            pass
+        options = {"initialdir": start} if start and os.path.isdir(start) else {}
+        chosen = filedialog.askdirectory(parent=root, title=PICK_TITLE, mustexist=False, **options)
+    except Exception:  # noqa: BLE001
+        return 3, ""
+    finally:
+        try:
+            root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+    return (0, os.path.normpath(chosen)) if chosen else (1, "")
+
+
+def pick_main(args: list[str]) -> int:
+    """`--pick portal|tk <carpeta inicial>`: abre el diálogo y escribe la carpeta elegida."""
+    method = args[0] if args else ""
+    start = args[1] if len(args) > 1 else ""
+    code, path = pick_portal(start) if method == "portal" else pick_tk(start) if method == "tk" else (3, "")
+    if code == 0:
+        sys.stdout.buffer.write(path.encode("utf-8", errors="surrogateescape"))
+        sys.stdout.buffer.flush()
+    return code
+
+
 # --- Descargas --------------------------------------------------------------
 
 
 class Download(threading.Thread):
-    def __init__(self, config: dict, job: dict):
+    def __init__(self, config: dict, job: dict, slots: Slots, document: str | None = None, fetcher=None):
         super().__init__(daemon=True)
         self.config = config
         self.job = job
         self.id: str = job["id"]
+        # La carpeta es la de cuando se pidió: cambiarla después no mueve una descarga en marcha.
+        self.out_dir: Path = config["outDir"]
+        self.slots = slots
+        #: Formato del documento, o None si es vídeo (lo baja yt-dlp).
+        self.document = document
+        self.fetcher = fetcher
         self.process: subprocess.Popen | None = None
         self.cancelled = False
         self._lock = threading.Lock()
@@ -946,14 +1820,58 @@ class Download(threading.Thread):
             terminate_group(process)
 
     def run(self) -> None:
-        out_dir: Path = self.config["outDir"]
+        result: dict = {"type": "cancelled", "id": self.id}
+        got_turn = False
+        try:
+            got_turn = self.slots.acquire(self, lambda: self.cancelled, self._queued)
+            if got_turn:
+                result = self._work()
+        except Exception as error:  # noqa: BLE001 - cualquier fallo se le cuenta al usuario
+            result = {"type": "error", "id": self.id, "message": f"No se pudo iniciar la descarga: {error}"}
+        finally:
+            if got_turn:
+                self.slots.release()
+        send(result)
+
+    def _queued(self) -> None:
+        # Solo se le dice a quien pidió cola: una extensión anterior no conoce este estado.
+        if self.job.get("queue") is True:
+            send({"type": "progress", "id": self.id, "stage": "queued"})
+
+    def _command(self, cookie_file: str | None, stem: str, work: Path, private_dir: str | None) -> tuple[list[str], str | None]:
+        """La orden que hace el trabajo y, si la hay, su entrada estándar."""
+        visible = list(self.config.get("visible", ()))
+        if self.document:
+            assert self.fetcher is not None
+            command, extra = self.fetcher
+            command = list(command)
+            visible += [path for path in extra if path not in visible]
+            headers = self.job.get("headers") if isinstance(self.job.get("headers"), dict) else {}
+            spec = {
+                "url": self.job["url"],
+                "format": self.document,
+                "dest": str(work / f"{stem}.{self.document}"),
+                "headers": {"referer": headers.get("referer"), "userAgent": headers.get("userAgent")},
+                "cookies": cookie_file,
+            }
+            payload: str | None = json.dumps(spec, ensure_ascii=False)
+        else:
+            command = build_command(self.config, self.job, cookie_file, stem, work)
+            payload = None
+        if self.config.get("sandboxed"):
+            command = sandbox_command(self.config["bwrap"], work, private_dir, visible) + command
+        return command, payload
+
+    def _work(self) -> dict:
+        out_dir = self.out_dir
         private_dir = None
+        work = None
         stem = None
-        started = False
         result: dict = {"type": "error", "id": self.id, "message": "La descarga no llegó a empezar"}
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             stem = reserve_stem(out_dir, sanitize_name(self.job.get("name")))
+            work = make_work_dir(out_dir)
 
             cookie_file = None
             cookies = self.job.get("cookies")
@@ -964,16 +1882,14 @@ class Download(threading.Thread):
                 with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                     handle.write(netscape_cookies(cookies))
 
-            command = build_command(self.config, self.job, cookie_file, stem)
-            if self.config.get("sandboxed"):
-                command = sandbox_command(self.config["bwrap"], out_dir, private_dir, self.config.get("visible", ())) + command
+            command, payload = self._command(cookie_file, stem, work, private_dir)
             with self._lock:
                 if self.cancelled:
                     result = {"type": "cancelled", "id": self.id}
                 else:
                     self.process = subprocess.Popen(
                         command,
-                        stdin=subprocess.DEVNULL,
+                        stdin=subprocess.DEVNULL if payload is None else subprocess.PIPE,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         text=True,
@@ -982,24 +1898,37 @@ class Download(threading.Thread):
                         env=child_env(),
                         **spawn_options(),
                     )
-                    started = True
             if self.process:
-                result = self._follow(self.process, out_dir, stem)
+                if payload is not None and self.process.stdin is not None:
+                    try:
+                        self.process.stdin.write(payload)
+                        self.process.stdin.close()
+                    except OSError:
+                        pass  # murió al arrancar: lo dirá su código de salida
+                result = self._follow(self.process, work, stem)
+                if result["type"] == "done":
+                    final = place(Path(result["path"]), out_dir, stem)
+                    result = {"type": "done", "id": self.id, "path": str(final), "size": os.path.getsize(final)}
+                elif result["type"] == "error":
+                    # Si falló pero dejó algún archivo entero, puede seguir sirviendo: se conserva.
+                    for leftover in finished_files(work):
+                        place(leftover, out_dir, stem)
         except Exception as error:  # noqa: BLE001 - cualquier fallo se le cuenta al usuario
-            result = {"type": "error", "id": self.id, "message": f"No se pudo iniciar la descarga: {error}"}
+            result = {"type": "error", "id": self.id, "message": f"No se pudo completar la descarga: {error}"}
         finally:
             # Las cookies se borran ANTES de avisar del resultado: cuando la extensión
             # oye "done", "cancelled" o "error", el archivo ya no existe.
             if private_dir:
                 shutil.rmtree(private_dir, ignore_errors=True)
+            # Con la carpeta de trabajo se va todo lo que quedara a medias.
+            if work:
+                shutil.rmtree(work, ignore_errors=True)
             if stem:
-                if started and result.get("type") != "done":
-                    cleanup_leftovers(out_dir, stem, everything=result.get("type") == "cancelled")
                 release_stem(out_dir, stem)
-        send(result)
+        return result
 
-    def _follow(self, process: subprocess.Popen, out_dir: Path, stem: str) -> dict:
-        """Sigue a yt-dlp mandando el progreso; devuelve el evento final sin enviarlo."""
+    def _follow(self, process: subprocess.Popen, work: Path, stem: str) -> dict:
+        """Sigue al proceso mandando el progreso; devuelve el evento final sin enviarlo."""
         final_path = None
         last_error = None
         last_sent = 0.0
@@ -1045,19 +1974,19 @@ class Download(threading.Thread):
 
         if self.cancelled:
             return {"type": "cancelled", "id": self.id}
-        if code == 0:
-            if not (final_path and os.path.isfile(final_path)):
-                # yt-dlp no dijo la ruta, o llegó ilegible: se busca por el nombre apartado.
-                found = sorted(
-                    path
-                    for path in out_dir.glob(glob_escape(stem) + ".*")
-                    if path.is_file() and not PARTIAL_RE.search(path.name)
-                )
+        told = bool(final_path and os.path.isfile(final_path))
+        # Si dijo dónde dejó el archivo y está, terminó: lo que fallara después
+        # (un subtítulo que no bajó) no le quita al usuario su vídeo.
+        if code == 0 or told:
+            if not told:
+                # No dijo la ruta, o llegó ilegible: se busca por el nombre apartado.
+                found = [path for path in finished_files(work) if path.name.startswith(stem + ".")]
                 final_path = str(found[0]) if found else None
             if final_path:
                 return {"type": "done", "id": self.id, "path": final_path, "size": os.path.getsize(final_path)}
-            last_error = last_error or "yt-dlp terminó sin dejar ningún archivo"
-        return {"type": "error", "id": self.id, "message": explain_failure(last_error, code, needs_crypto)}
+            last_error = last_error or "La descarga terminó sin dejar ningún archivo"
+        tool = "La descarga del documento" if self.document else "yt-dlp"
+        return {"type": "error", "id": self.id, "message": explain_failure(last_error, code, needs_crypto, tool)}
 
 
 class Host:
@@ -1068,12 +1997,18 @@ class Host:
             home_visible([self.config["ytDlp"], self.config["ffmpeg"]]) if self.config["sandboxed"] else []
         )
         self.config["jsRuntime"] = find_js_runtime(self.config["sandboxed"])
+        self.fetcher = fetch_runner(self.config)
+        self.slots = Slots(MAX_ACTIVE_DOWNLOADS)
         self.downloads: dict[str, Download] = {}
         self._probe: dict | None = None
+        self._pick_lock = threading.Lock()
+        self._picking = False
+        self._picker: dict = {"process": None}
         try:
             purge_stale(private_root())
         except OSError:
             pass  # Sin carpeta privada no hay restos que limpiar; la descarga lo dirá si falla.
+        purge_work(self.config["outDir"])
 
     def probe(self) -> dict:
         """Versión y capacidades de yt-dlp. Tarda en torno a un segundo: una vez por proceso."""
@@ -1091,6 +2026,15 @@ class Host:
             and (under_home(tool) or under_home(os.path.realpath(tool)))
         )
 
+    def folder_state(self) -> dict:
+        """Dónde se guarda, dónde se guardaba antes y cuánto sitio queda."""
+        out_dir = self.config["outDir"]
+        return {
+            "outDir": str(out_dir),
+            "recentDirs": [str(item) for item in self.config["recentDirs"]],
+            "freeBytes": free_bytes(out_dir),
+        }
+
     def status(self) -> dict:
         probe = self.probe()
         return {
@@ -1104,7 +2048,9 @@ class Host:
             "sandbox": bool(self.config["sandboxed"]),
             "cookiesInMemory": cookies_in_memory(),
             "jsRuntime": self.config["jsRuntime"][0] if self.config["jsRuntime"] else None,
-            "outDir": str(self.config["outDir"]),
+            **self.folder_state(),
+            # Hay con qué abrir el diálogo de carpetas del sistema.
+            "picker": bool(picker_commands("")),
             # Solo cuando hay algo que arreglar y se sabe qué es.
             **({"problem": HIDDEN_TOOL_HINT} if self.tool_hidden() else {}),
         }
@@ -1121,6 +2067,10 @@ class Host:
                 download.cancel()
         elif kind == "reveal":
             self.reveal(message.get("path"))
+        elif kind == "set-folder":
+            self.set_folder(message)
+        elif kind == "pick-folder":
+            self.pick_folder(message)
         else:
             raise Invalid(f"Tipo de mensaje desconocido: {kind!r}")
 
@@ -1130,34 +2080,118 @@ class Host:
             raise Invalid("Identificador de descarga no válido")
         try:
             message["url"] = validate_url(message.get("url"))
-            if not self.config["ytDlp"]:
-                raise Invalid("No se encuentra yt-dlp en este equipo")
-            if self.tool_hidden():
-                raise Invalid(HIDDEN_TOOL_HINT)
-            if job_mode(message) == "audio" and not self.config["ffmpeg"]:
-                raise Invalid("Para guardar solo el audio hace falta ffmpeg, y no está en este equipo")
+            document = document_format(message)
+            if document:
+                if self.fetcher is None:
+                    raise Invalid(NO_FETCH_HINT)
+            else:
+                if not self.config["ytDlp"]:
+                    raise Invalid("No se encuentra yt-dlp en este equipo")
+                if self.tool_hidden():
+                    raise Invalid(HIDDEN_TOOL_HINT)
+                if job_mode(message) == "audio" and not self.config["ffmpeg"]:
+                    raise Invalid("Para guardar solo el audio hace falta ffmpeg, y no está en este equipo")
             self.downloads = {k: d for k, d in self.downloads.items() if d.is_alive()}
             if job_id in self.downloads:
                 raise Invalid("Esa descarga ya está en marcha")
-            if len(self.downloads) >= MAX_ACTIVE_DOWNLOADS:
+            # Sin pedir cola, la cuarta se rechaza, como siempre. Con cola, espera su turno.
+            if message.get("queue") is True:
+                if len(self.downloads) >= MAX_ACTIVE_DOWNLOADS + MAX_QUEUED_DOWNLOADS:
+                    raise Invalid("Hay demasiadas descargas en cola; espera a que acaben algunas")
+            elif len(self.downloads) >= MAX_ACTIVE_DOWNLOADS:
                 raise Invalid(f"Ya hay {MAX_ACTIVE_DOWNLOADS} descargas en marcha; espera a que acabe alguna")
         except Invalid as error:
             send({"type": "error", "id": job_id, "message": str(error)})
             return
-        download = Download(self.config, message)
+        download = Download(self.config, message, self.slots, document, self.fetcher)
         self.downloads[job_id] = download
         download.start()
 
+    # --- Carpeta de destino ---
+
+    def use_folder(self, value: object) -> None:
+        """Pasa a guardar en esa carpeta y lo apunta en la configuración. `Invalid` si no vale."""
+        folder = prepare_folder(value)
+        current = self.config["outDir"]
+        same = lambda a, b: os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))  # noqa: E731
+        if same(folder, current):
+            return
+        recent: list[Path] = []
+        for item in [current, *self.config["recentDirs"]]:
+            if not same(item, folder) and not any(same(item, kept) for kept in recent):
+                recent.append(Path(item))
+        recent = recent[:MAX_RECENT_DIRS]
+        try:
+            save_folder(folder, recent)
+        except OSError as error:
+            raise Invalid(f"No se pudo guardar la configuración: {error.strerror or error}") from error
+        self.config["outDir"] = folder
+        self.config["recentDirs"] = recent
+        purge_work(folder)
+
+    def _folder_request(self, message: dict) -> str:
+        request_id = message.get("id")
+        if not isinstance(request_id, str) or not ID_RE.match(request_id):
+            raise Invalid("Identificador de petición no válido")
+        return request_id
+
+    def _folder_reply(self, request_id: str, **extra) -> None:
+        send({"type": "folder", "id": request_id, **self.folder_state(), **extra})
+
+    def set_folder(self, message: dict) -> None:
+        request_id = self._folder_request(message)
+        try:
+            self.use_folder(message.get("path"))
+        except Invalid as error:
+            self._folder_reply(request_id, ok=False, error=str(error))
+            return
+        self._folder_reply(request_id, ok=True)
+
+    def pick_folder(self, message: dict) -> None:
+        request_id = self._folder_request(message)
+        with self._pick_lock:
+            if self._picking:
+                self._folder_reply(request_id, ok=False, error="Ya hay un diálogo de carpeta abierto.")
+                return
+            self._picking = True
+        threading.Thread(target=self._pick, args=(request_id,), daemon=True).start()
+
+    def _pick(self, request_id: str) -> None:
+        try:
+            start = self.config["outDir"]
+            while not start.is_dir() and start.parent != start:
+                start = start.parent
+            # Mientras el diálogo está abierto se avisa cada poco: mantiene vivo al background.
+            outcome, chosen = run_picker(str(start), lambda: send({"type": "waiting", "id": request_id}), self._picker)
+            if outcome == "ok":
+                try:
+                    self.use_folder(chosen)
+                    self._folder_reply(request_id, ok=True)
+                except Invalid as error:
+                    self._folder_reply(request_id, ok=False, error=str(error))
+            elif outcome == "cancelled":
+                self._folder_reply(request_id, ok=False, cancelled=True)
+            else:
+                self._folder_reply(request_id, ok=False, error=NO_PICKER_HINT)
+        except Exception as error:  # noqa: BLE001 - que un fallo aquí no deje la petición sin respuesta
+            self._folder_reply(request_id, ok=False, error=f"No se pudo abrir el diálogo de carpetas: {error}")
+        finally:
+            with self._pick_lock:
+                self._picking = False
+
     def reveal(self, path: object) -> None:
-        """Enseña un archivo descargado en su carpeta, solo si está dentro del destino."""
+        """Enseña un archivo descargado en su carpeta, solo si está en una carpeta de destino.
+
+        Vale la de ahora y las anteriores: lo que se bajó antes de cambiarla sigue donde estaba.
+        """
         if not isinstance(path, str):
             return
         try:
             target = Path(path).resolve()
-            out_dir = self.config["outDir"].resolve()
+            roots = [Path(item).resolve() for item in (self.config["outDir"], *self.config["recentDirs"])]
         except OSError:
             return
-        if target != out_dir and out_dir not in target.parents:
+        if not any(target == root or root in target.parents for root in roots):
             return
         try:
             if IS_WINDOWS:
@@ -1177,6 +2211,12 @@ class Host:
             pass  # No poder abrir la carpeta no es motivo para tumbar el ayudante.
 
     def shutdown(self) -> None:
+        picker = self._picker.get("process")
+        if picker and picker.poll() is None:
+            try:
+                picker.kill()
+            except OSError:
+                pass
         for download in self.downloads.values():
             download.cancel()
         for download in self.downloads.values():
@@ -1210,12 +2250,16 @@ def check() -> int:
         isolation = "no (solo existe en Linux)"
     else:
         isolation = "no" if config["bwrap"] else "no (falta bubblewrap)"
+    pickers = [name for name, _command in picker_commands("")]
     lines = [
         f"Offloader, ayudante local {VERSION} ({status['platform']}, Python {python})",
         f"  Configuración:       {config_path()}",
         f"  Carpeta de destino:  {config['outDir']}",
+        "  Elegir carpeta:      "
+        + (f"con el diálogo del sistema ({', '.join(pickers)})" if pickers else "escribiendo la ruta (no hay diálogo)"),
         "  yt-dlp:              " + (f"{version} ({tool})" if tool else missing),
         "  ffmpeg:              " + (config["ffmpeg"] or missing),
+        "  Documentos:          " + ("sí" if host.fetcher else "no (" + NO_FETCH_HINT + ")"),
         "  Descifrado AES-128:  " + ("sí" if status["crypto"] else "no (falta pycryptodomex)"),
         "  Motor de JavaScript: "
         + (f"{runtime[0]} ({runtime[1]})" if runtime else "ninguno (YouTube puede ofrecer menos calidades)"),
@@ -1234,6 +2278,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if "--check" in argv[1:]:
         return check()
+    # Modos internos: los lanza este mismo script, nunca el navegador.
+    if argv[1:2] == ["--fetch"]:
+        return fetch_main()
+    if argv[1:2] == ["--pick"]:
+        return pick_main(argv[2:])
     if not caller_allowed(argv):
         return 2
     binary_stdio()

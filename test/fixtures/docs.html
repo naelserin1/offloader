@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Tema 3: redes — Academia de prueba</title>
+  </head>
+  <body>
+    <h1>Material del tema</h1>
+    <p>
+      Como la página de material de un curso: enlaces a apuntes y presentaciones, un visor incrustado y un
+      documento que el sitio sirve desde una dirección sin extensión. No hay ningún vídeo.
+    </p>
+    <ul>
+      <li><a id="apuntes" href="media/docs/apuntes.pdf">Apuntes del tema 3</a></li>
+      <!-- Un texto que no dice nada: el nombre sale de la dirección. -->
+      <li><a id="diapositivas" href="media/docs/tema-1.pptx">Descargar</a></li>
+      <!-- Solo para quien ha iniciado sesión. -->
+      <li><a id="guia" href="/private/media/docs/apuntes.pdf">Guía del alumno</a></li>
+      <!-- Acaba en .pdf pero el sitio contesta con una página. -->
+      <li><a id="caducado" href="/docs/caducado.pdf">Examen resuelto</a></li>
+      <!-- Una página normal, aunque lleve ".pdf" en la dirección: no es un documento. -->
+      <li><a id="pagina" href="index.html?hoja=resumen.pdf">Ver el resumen en línea</a></li>
+    </ul>
+
+    <iframe id="visor" title="Esquema de la red" src="viewer.html?file=/media/docs/esquema.pdf" width="340" height="120"></iframe>
+
+    <script>
+      // "Iniciar sesión": el servidor de pruebas solo pide esta cookie.
+      document.cookie = 'offloader_session=valid; path=/';
+      // El sitio pide por su cuenta un documento a una dirección sin extensión.
+      fetch('/api/material/7').catch(() => {});
+    </script>
+  </body>
+</html>

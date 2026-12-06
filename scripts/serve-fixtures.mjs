@@ -25,11 +25,24 @@ const TYPES = {
   '.ts': 'video/mp2t',
   '.m4s': 'video/iso.segment',
   '.mp4': 'video/mp4',
+  '.pdf': 'application/pdf',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
 
-/** Rutas sin extensión que se sirven desde un archivo, como hace una API real. */
+/**
+ * Rutas que se sirven desde otro archivo, como hace una API real: sin extensión,
+ * con el tipo que se diga aquí y, si hace falta, con más cabeceras.
+ */
 const ALIASES = {
   '/api/lesson/1/manifest': { file: '/media/hls-aes/master.m3u8', type: `${HLS_TYPE}; charset=utf-8` },
+  // Un documento que solo se reconoce por el nombre con el que el sitio dice que se guarde.
+  '/api/material/7': {
+    file: '/media/docs/apuntes.pdf',
+    type: 'application/octet-stream',
+    headers: { 'Content-Disposition': 'attachment; filename="Guia del curso.pdf"' },
+  },
+  // Lo que devuelve un sitio cuando la sesión caducó: una página, aunque la dirección acabe en .pdf.
+  '/docs/caducado.pdf': { file: '/static/sesion-caducada.html', type: 'text/html; charset=utf-8' },
 };
 
 /**
@@ -82,6 +95,7 @@ function handle(req, res) {
     'Content-Type': alias?.type ?? TYPES[extname(file)] ?? 'application/octet-stream',
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'no-store',
+    ...alias?.headers,
   };
 
   const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? '');

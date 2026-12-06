@@ -41,6 +41,27 @@ describe('lista de descargas', () => {
     expect(jobs[0]!.eta).toBeUndefined();
   });
 
+  it('en cola: sigue viva, sin progreso que enseñar, hasta que le toca', () => {
+    let jobs = applyEvent([job('a'), job('b')], { type: 'progress', id: 'a', stage: 'queued' }, 1);
+    expect(jobs[0]).toMatchObject({ status: 'queued' });
+    expect(jobs[0]!.percent).toBeUndefined();
+    expect(activeJobs(jobs).map((j) => j.id)).toEqual(['a', 'b']);
+    jobs = applyEvent(jobs, { type: 'progress', id: 'a', stage: 'downloading', percent: 3 }, 2);
+    expect(jobs[0]).toMatchObject({ status: 'downloading', percent: 3 });
+    // Y se puede cancelar mientras espera.
+    const cancelled = applyEvent([job('c', { status: 'queued' })], { type: 'cancelled', id: 'c' }, 3);
+    expect(cancelled[0]).toMatchObject({ status: 'cancelled', finishedAt: 3 });
+    // Si el ayudante se cierra, las que esperaban también fallan.
+    expect(failActive([job('d', { status: 'queued' })], 'cerrado', 4)[0]!.status).toBe('error');
+    expect(clearFinished([job('e', { status: 'queued' })])).toHaveLength(1);
+  });
+
+  it('las respuestas sobre la carpeta no tocan ninguna descarga, aunque coincida el identificador', () => {
+    const jobs = [job('a', { status: 'downloading', percent: 10 })];
+    expect(applyEvent(jobs, { type: 'folder', id: 'a', ok: true, outDir: '/home/ana/Cine' }, 1)).toEqual(jobs);
+    expect(applyEvent(jobs, { type: 'waiting', id: 'a' }, 1)).toEqual(jobs);
+  });
+
   it('terminar, cancelar y fallar cierran la descarga', () => {
     const done = applyEvent([job('a')], { type: 'done', id: 'a', path: '/v/Clase a.mp4', size: 99 }, 50);
     expect(done[0]).toMatchObject({ status: 'done', percent: 100, path: '/v/Clase a.mp4', size: 99, finishedAt: 50 });

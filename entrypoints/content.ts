@@ -1,20 +1,35 @@
 import { browser } from 'wxt/browser';
 import { defineContentScript } from 'wxt/utils/define-content-script';
+import { docFromUrl, isGoogleDoc, unwrapViewer } from '@/lib/detect/docs';
 import { psshSystems } from '@/lib/detect/drm';
 import { matchEmbed } from '@/lib/detect/embeds';
 import { readSettings, watchSettings } from '@/lib/settings';
 import { createToaster } from '@/lib/ui/toast';
-import type { BackgroundMessage, ContentMessage, DrmSystem } from '@/lib/types';
+import type { BackgroundMessage, ContentMessage, DocLink, DrmSystem } from '@/lib/types';
 
 const SCAN_DELAY_MS = 500;
 const MAX_URLS = 20;
+const MAX_DOCS = 60;
+const MAX_URL_LENGTH = 2048;
+const MAX_LABEL = 160;
 
-/** Un frame sin vídeos ni reproductores no manda nada: así la mayoría de páginas no despiertan al background. */
+/**
+ * Enlaces que pueden ser un documento. El filtro lo hace el navegador, que es
+ * rápido aunque la página tenga miles de enlaces; después se mira la extensión de verdad.
+ */
+const DOC_LINKS = ['.pdf', '.ppt', '.pps', '.odp', '.key', '.doc', '.odt', '.xls', '.ods']
+  .map((ext) => `a[href*="${ext}" i]`)
+  .join(',');
+/** Donde una página incrusta un documento o su visor. */
+const DOC_FRAMES = 'iframe[src], embed[src], object[data]';
+
+/** Un frame sin vídeos, reproductores ni documentos no manda nada: así la mayoría de páginas no despiertan al background. */
 const NOTHING = JSON.stringify({
   type: 'scan',
   scan: { videoCount: 0, mseCount: 0, emeCount: 0 },
   videos: [],
   embeds: [],
+  docs: [],
 } satisfies ContentMessage);
 
 export default defineContentScript({
@@ -70,11 +85,31 @@ export default defineContentScript({
         if (embeds.size < MAX_URLS && matchEmbed(frame.src)) embeds.add(frame.src);
       }
 
+      // Presentaciones y documentos: enlaces a un archivo y visores incrustados. Solo se
+      // apunta su dirección y cómo los llama la página; nadie los pide hasta que el usuario lo dice.
+      const docs = new Map<string, DocLink>();
+      const addDoc = (url: string, label: string | null | undefined): void => {
+        if (docs.size >= MAX_DOCS || docs.has(url) || url.length > MAX_URL_LENGTH || !/^https?:\/\//i.test(url)) return;
+        const text = (label ?? '').replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL);
+        docs.set(url, text ? { url, label: text } : { url });
+      };
+      for (const anchor of document.querySelectorAll<HTMLAnchorElement>(DOC_LINKS)) {
+        if (docs.size >= MAX_DOCS) break;
+        if (!docFromUrl(anchor.href)) continue;
+        addDoc(anchor.href, anchor.getAttribute('download') || anchor.textContent?.trim() || anchor.title || anchor.getAttribute('aria-label'));
+      }
+      for (const holder of document.querySelectorAll<HTMLIFrameElement | HTMLEmbedElement | HTMLObjectElement>(DOC_FRAMES)) {
+        if (docs.size >= MAX_DOCS) break;
+        const url = holder instanceof HTMLObjectElement ? holder.data : holder.src;
+        if (docFromUrl(url) || unwrapViewer(url) || isGoogleDoc(url)) addDoc(url, holder.title);
+      }
+
       const message: ContentMessage = {
         type: 'scan',
         scan: { videoCount: elements.length, mseCount, emeCount },
         videos: [...videos],
         embeds: [...embeds],
+        docs: [...docs.values()],
       };
       const serialized = JSON.stringify(message);
       if (serialized !== lastSent) {
@@ -124,7 +159,7 @@ export default defineContentScript({
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['src'],
+        attributeFilter: ['src', 'href', 'data'],
       });
       schedule();
     }

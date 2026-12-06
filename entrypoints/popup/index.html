@@ -28,6 +28,9 @@
       <button type="button" role="tab" class="tab" data-tab="videos" aria-selected="true">
         Vídeos <span class="count" id="count-videos" hidden></span>
       </button>
+      <button type="button" role="tab" class="tab" data-tab="docs" aria-selected="false">
+        Documentos <span class="count" id="count-docs" hidden></span>
+      </button>
       <button type="button" role="tab" class="tab" data-tab="downloads" aria-selected="false">
         Descargas <span class="count" id="count-downloads" hidden></span>
       </button>
@@ -62,6 +65,17 @@
       </div>
     </section>
 
+    <section class="panel" data-panel="docs" role="tabpanel">
+      <div id="docs-helper" class="notice warn" hidden></div>
+      <div id="docs-bar" class="docs-bar" hidden>
+        <span id="docs-summary"></span>
+        <button id="docs-all" type="button" class="ghost">Descargar todos</button>
+      </div>
+      <p id="docs-error" class="note warn docs-error" hidden></p>
+      <ul id="doc-list" class="candidates docs"></ul>
+      <p id="no-docs" class="empty" hidden></p>
+    </section>
+
     <section class="panel" data-panel="downloads" role="tabpanel">
       <p id="no-jobs" class="empty">Todavía no has descargado nada en esta sesión.</p>
       <div id="jobs" hidden>
@@ -80,6 +94,16 @@
         </details>
       </div>
     </section>
+
+    <div id="folder" class="folder" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M3 7.500a2 2 0 0 1 2-2h4l2 2.500h8a2 2 0 0 1 2 2v7.500a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+      </svg>
+      <button id="folder-open" type="button" class="link folder-path"></button>
+      <span id="folder-free" class="folder-free"></span>
+      <button id="folder-change" type="button" class="link">Cambiar</button>
+    </div>
+    <p id="folder-note" class="folder-note" hidden></p>
 
     <footer>
       <span id="status">Vigilando esta pestaña</span>

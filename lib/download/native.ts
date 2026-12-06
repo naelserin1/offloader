@@ -1,6 +1,9 @@
 import { browser, type Browser } from 'wxt/browser';
 import type { HelperStatus, HostEvent, HostRequest } from '../types';
 
+/** Cómo acaba una petición sobre la carpeta de destino: lo que dice el ayudante, o que se perdió. */
+export type FolderReply = Extract<HostEvent, { type: 'folder' }> | { type: 'lost'; reason: string };
+
 export const HOST_NAME = 'com.offloader.host';
 
 const PING_TIMEOUT_MS = 6000;
@@ -16,6 +19,8 @@ const IDLE_RELEASE_MS = 3000;
 export class NativeLink {
   private port: Browser.runtime.Port | undefined;
   private pings: Array<(status: HelperStatus) => void> = [];
+  /** Peticiones sobre la carpeta de destino que esperan respuesta, por su identificador. */
+  private folders = new Map<string, (reply: FolderReply) => void>();
   private releaseTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
@@ -43,11 +48,22 @@ export class NativeLink {
           cookiesInMemory: message.cookiesInMemory,
           jsRuntime: message.jsRuntime,
           outDir: message.outDir,
+          ...(Array.isArray(message.recentDirs)
+            ? { recentDirs: message.recentDirs.filter((d) => typeof d === 'string') }
+            : {}),
+          ...(typeof message.freeBytes === 'number' ? { freeBytes: message.freeBytes } : {}),
+          ...(typeof message.picker === 'boolean' ? { picker: message.picker } : {}),
           ...(typeof message.problem === 'string' && message.problem ? { problem: message.problem } : {}),
         };
         for (const resolve of this.pings.splice(0)) resolve(status);
         return;
       }
+      if (message?.type === 'folder') {
+        this.folders.get(message.id)?.(message);
+        return;
+      }
+      // El diálogo de carpetas sigue abierto: basta con que el mensaje llegue para seguir despiertos.
+      if (message?.type === 'waiting') return;
       this.onEvent(message);
     });
 
@@ -59,6 +75,7 @@ export class NativeLink {
         'El ayudante se cerró';
       if (this.port === port) this.port = undefined;
       for (const resolve of this.pings.splice(0)) resolve({ available: false, error: reason });
+      for (const resolve of [...this.folders.values()]) resolve({ type: 'lost', reason });
       this.onLost(reason);
     });
     return port;
@@ -92,13 +109,36 @@ export class NativeLink {
     this.open().postMessage(message);
   }
 
+  /**
+   * Pide al ayudante que cambie de carpeta (`path`) o que abra el diálogo del
+   * sistema (sin `path`), y espera su respuesta. Nunca rechaza. El diálogo puede
+   * estar abierto minutos: mientras tanto el puerto no se suelta.
+   */
+  askFolder(path: string | undefined, timeoutMs: number): Promise<FolderReply> {
+    return new Promise((resolve) => {
+      const id = crypto.randomUUID();
+      const finish = (reply: FolderReply) => {
+        if (!this.folders.delete(id)) return;
+        clearTimeout(timer);
+        resolve(reply);
+      };
+      const timer = setTimeout(() => finish({ type: 'lost', reason: 'El ayudante no responde' }), timeoutMs);
+      this.folders.set(id, finish);
+      try {
+        this.post(path === undefined ? { type: 'pick-folder', id } : { type: 'set-folder', id, path });
+      } catch (err) {
+        finish({ type: 'lost', reason: err instanceof Error ? err.message : String(err) });
+      }
+    });
+  }
+
   /** Suelta el puerto al poco rato si no hay nada en marcha. */
   releaseWhenIdle(hasActive: () => Promise<boolean>): void {
     clearTimeout(this.releaseTimer);
     this.releaseTimer = setTimeout(() => {
       void hasActive().then((active) => {
         // Con una pregunta pendiente tampoco se cierra: su respuesta se perdería.
-        if (active || !this.port || this.pings.length > 0) return;
+        if (active || !this.port || this.pings.length > 0 || this.folders.size > 0) return;
         const port = this.port;
         this.port = undefined;
         port.disconnect();

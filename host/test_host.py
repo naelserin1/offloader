@@ -1,12 +1,17 @@
 """Pruebas del ayudante. Uso: python -m unittest host/test_host.py"""
 
+import functools
+import http.server
 import io
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -21,7 +26,7 @@ def frame(payload) -> bytes:
     return struct.pack("=I", len(body)) + body
 
 
-CONFIG = {"ytDlp": "/usr/bin/yt-dlp", "ffmpeg": "/usr/bin/ffmpeg", "outDir": Path("/destino")}
+CONFIG = {"ytDlp": "/usr/bin/yt-dlp", "ffmpeg": "/usr/bin/ffmpeg", "outDir": Path("/destino"), "recentDirs": []}
 POSIX = os.name != "nt"
 
 
@@ -151,6 +156,10 @@ class Command(unittest.TestCase):
         self.assertEqual(command[command.index("--paths") + 1], str(CONFIG["outDir"]))
         self.assertEqual(command[command.index("--output") + 1], "Clase 1.%(ext)s")
         self.assertNotIn("--cookies", command)
+        # En una descarga de verdad yt-dlp escribe en su carpeta de trabajo, no en la de destino.
+        work = Path("/destino/.offloader-1-abc")
+        staged = host.build_command(CONFIG, self.job(), None, "Clase 1", work)
+        self.assertEqual(staged[staged.index("--paths") + 1], str(work))
 
     def test_cabeceras_solo_las_permitidas(self):
         command = host.build_command(
@@ -234,6 +243,21 @@ class Command(unittest.TestCase):
         for bad in (None, 50, 99999, "720", "720]+rm", -1, True, 720.5):
             self.assertEqual(selector(pick(bad)), "bv*+ba/b", msg=repr(bad))
 
+    def test_idioma_del_audio(self):
+        selector = lambda **job: (lambda c: c[c.index("-f") + 1])(host.build_command(CONFIG, self.job(**job), None, "v"))  # noqa: E731
+        # Primero la pista en ese idioma (también escrito con tres letras); si no la hay, lo de siempre.
+        self.assertEqual(
+            selector(audioLangs=["es"], maxHeight=720),
+            "bv*[height<=?720]+ba[language^=es]/bv*[height<=?720]+ba[language^=spa]/"
+            "bv*[height<=?720]+ba/b[height<=?720]/bv*+ba/b",
+        )
+        self.assertEqual(selector(audioLangs=["en-US", "ja"]), "bv*+ba[language^=en-US]/bv*+ba[language^=ja]/bv*+ba[language^=jpn]/bv*+ba/b")
+        self.assertEqual(selector(mode="audio", audioLangs=["fr"]), "ba[language^=fr]/ba[language^=fra]/ba[language^=fre]/" + host.AUDIO_SELECTOR)
+        # Lo que no parece un código de idioma no llega al selector.
+        for bad in (None, "es", ["es]+rm"], ["*"], [7], ["e"], ["es,en"]):
+            self.assertEqual(selector(audioLangs=bad), "bv*+ba/b", msg=repr(bad))
+        self.assertEqual(len(host.audio_langs(["aa", "bb", "cc", "dd", "ee", "ff"])), host.MAX_AUDIO_LANGS)
+
 
 class Progress(unittest.TestCase):
     def parse(self, fields):
@@ -309,22 +333,61 @@ class Parts(unittest.TestCase):
         self.assertIsNone(plan.overall(None, None))
 
 
-class Leftovers(unittest.TestCase):
-    def test_cancelada_borra_todo_lo_suyo_y_nada_mas(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp)
-            for name in ("Clase.f137.mp4", "Clase.mp4.part", "Clase.mp4.ytdl", "Clase (2).mp4", "Clase2.mp4", "Otra.mp4.part"):
-                (out / name).touch()
-            self.assertEqual(host.cleanup_leftovers(out, "Clase", everything=True), 3)
-            self.assertEqual(sorted(p.name for p in out.iterdir()), ["Clase (2).mp4", "Clase2.mp4", "Otra.mp4.part"])
+class WorkFolder(unittest.TestCase):
+    """La carpeta de trabajo de una descarga: lo único que ve yt-dlp del destino."""
 
-    def test_fallida_solo_borra_los_trozos(self):
+    def test_es_privada_y_va_dentro_del_destino(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            for name in ("Clase [1].mp4", "Clase [1].mp4.part", "Clase [1].f1.mp4.part-Frag3", "Clase [1].mp4.ytdl"):
-                (out / name).touch()
-            self.assertEqual(host.cleanup_leftovers(out, "Clase [1]", everything=False), 3)
-            self.assertEqual([p.name for p in out.iterdir()], ["Clase [1].mp4"])
+            work = host.make_work_dir(out)
+            self.assertEqual(work.parent, out)
+            self.assertTrue(work.name.startswith(f".offloader-{os.getpid()}-"))
+            self.assertRegex(work.name, host.WORK_DIR_RE)
+            if POSIX:
+                self.assertEqual(work.stat().st_mode & 0o777, 0o700)
+
+    def test_al_arrancar_se_borran_las_de_un_ayudante_muerto(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            dead = subprocess.Popen([sys.executable, "-c", "pass"])
+            dead.wait()
+            stale = out / f".offloader-{dead.pid}-abc"
+            mine = out / f".offloader-{os.getpid()}-def"
+            other = out / ".offloader-notas"
+            for folder in (stale, mine, other):
+                folder.mkdir()
+            (stale / "Clase.mp4.part").write_text("medio vídeo")
+            (out / "Clase.mp4").write_text("un vídeo del usuario")
+
+            self.assertEqual(host.purge_work(out), 1)
+            self.assertFalse(stale.exists())
+            self.assertTrue(mine.exists(), "la de un ayudante vivo no se toca")
+            self.assertTrue(other.exists(), "lo que no es nuestro no se toca")
+            self.assertTrue((out / "Clase.mp4").exists())
+            self.assertEqual(host.purge_work(out / "no-existe"), 0)
+
+    def test_solo_cuentan_los_archivos_enteros(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for name in ("Clase [1].mp4", "Clase [1].mp4.part", "Clase [1].f1.mp4.part-Frag3", "Clase [1].mp4.ytdl", "Apuntes.pdf.part"):
+                (work / name).touch()
+            self.assertEqual([p.name for p in host.finished_files(work)], ["Clase [1].mp4"])
+            self.assertEqual(host.finished_files(work / "no-existe"), [])
+
+    def test_el_archivo_terminado_se_mueve_sin_pisar_nada(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            work = host.make_work_dir(out)
+            (work / "Clase.mp4").write_text("nuevo")
+            (work / "Clase.es.vtt").write_text("subtítulos")
+            self.assertEqual(host.place(work / "Clase.mp4", out, "Clase"), out / "Clase.mp4")
+            self.assertEqual(host.place(work / "Clase.es.vtt", out, "Clase"), out / "Clase.es.vtt")
+            # Si mientras tanto apareció uno con ese nombre, no se pisa.
+            (work / "Clase.mp4").write_text("otro")
+            self.assertEqual(host.place(work / "Clase.mp4", out, "Clase"), out / "Clase (2).mp4")
+            self.assertEqual((out / "Clase.mp4").read_text(), "nuevo")
+            self.assertEqual((out / "Clase (2).mp4").read_text(), "otro")
+            self.assertEqual(list(work.iterdir()), [])
 
 
 class Failures(unittest.TestCase):
@@ -475,8 +538,11 @@ class Platforms(unittest.TestCase):
         out.mkdir()
         (out / "clase.mp4").touch()
         (self.home / "secreto.txt").touch()
+        before = self.home / "Antes"
+        before.mkdir()
+        (before / "vieja.mp4").touch()
         instance = host.Host.__new__(host.Host)
-        instance.config = {"outDir": out}
+        instance.config = {"outDir": out, "recentDirs": [before]}
         with as_platform("linux"), mock.patch.object(host, "which", return_value="/usr/bin/xdg-open"), \
                 mock.patch.object(host.subprocess, "Popen") as popen:
             instance.reveal(str(self.home / "secreto.txt"))
@@ -484,6 +550,12 @@ class Platforms(unittest.TestCase):
             instance.reveal(None)
             popen.assert_not_called()
             instance.reveal(str(out / "clase.mp4"))
+            self.assertEqual(popen.call_args[0][0], ["/usr/bin/xdg-open", str(out.resolve())])
+            # Lo que se bajó antes de cambiar de carpeta sigue pudiéndose enseñar.
+            instance.reveal(str(before / "vieja.mp4"))
+            self.assertEqual(popen.call_args[0][0], ["/usr/bin/xdg-open", str(before.resolve())])
+            # Y la propia carpeta de destino, que es lo que abre el botón de las opciones.
+            instance.reveal(str(out))
             self.assertEqual(popen.call_args[0][0], ["/usr/bin/xdg-open", str(out.resolve())])
 
     def test_sabe_si_un_proceso_sigue_vivo(self):
@@ -512,12 +584,17 @@ class Platforms(unittest.TestCase):
 
     def test_el_estado_dice_sistema_y_capacidades(self):
         instance = host.Host.__new__(host.Host)
-        instance.config = {"ytDlp": None, "ffmpeg": None, "sandboxed": False, "jsRuntime": None, "outDir": self.home}
+        instance.config = {"ytDlp": None, "ffmpeg": None, "sandboxed": False, "jsRuntime": None,
+                           "outDir": self.home / "Vídeos", "recentDirs": [self.home / "Antes"]}  # fmt: skip
         instance._probe = {"version": "2026.11.23", "crypto": True}
-        with as_platform("win"):
+        with as_platform("win"), mock.patch.object(host, "picker_commands", return_value=[("tk", ["x"])]):
             status = instance.status()
         self.assertEqual(status["platform"], "win")
-        self.assertEqual(status["features"], ["audio", "container", "subtitles"])
+        self.assertEqual(status["features"], ["audio", "container", "subtitles", "folder", "documents", "audiolang", "queue"])
+        self.assertEqual(status["outDir"], str(self.home / "Vídeos"))
+        self.assertEqual(status["recentDirs"], [str(self.home / "Antes")])
+        self.assertGreater(status["freeBytes"], 0, "aunque la carpeta aún no exista, se mira dónde estará")
+        self.assertIs(status["picker"], True)
         self.assertEqual(status["version"], host.VERSION)
         self.assertEqual((status["ytDlp"], status["crypto"], status["sandbox"]), ("2026.11.23", True, False))
 
@@ -729,6 +806,799 @@ class Isolation(unittest.TestCase):
     def test_sin_bubblewrap_no_hay_sandbox(self):
         self.assertFalse(host.sandbox_usable(None))
         self.assertFalse(host.sandbox_usable("/no/existe/bwrap"))
+
+
+
+class Folder(unittest.TestCase):
+    """La carpeta de destino que se pide desde la extensión: qué se acepta y qué no."""
+
+    def setUp(self):
+        self._env = dict(os.environ)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(os.path.realpath(self._tmp.name)) / "casa"
+        self.home.mkdir()
+        os.environ["HOME"] = os.environ["USERPROFILE"] = str(self.home)
+        os.environ["XDG_CONFIG_HOME"] = str(self.home / ".config")
+        for name in ("APPDATA", "LOCALAPPDATA", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+            os.environ.pop(name, None)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._env)
+        self._tmp.cleanup()
+
+    def rejected(self, value) -> str:
+        with self.assertRaises(host.Invalid, msg=repr(value)) as caught:
+            host.check_folder(value)
+        return str(caught.exception)
+
+    def test_una_carpeta_normal_de_la_carpeta_personal_vale(self):
+        self.assertEqual(host.check_folder(str(self.home / "Vídeos" / "Curso de redes")), self.home / "Vídeos" / "Curso de redes")
+        self.assertEqual(host.check_folder(str(self.home)), self.home)
+        self.assertEqual(host.check_folder("  " + str(self.home / "Cine") + "  "), self.home / "Cine", "sin los espacios de pegar")
+        if POSIX:
+            self.assertEqual(host.check_folder("~/Películas"), self.home / "Películas")
+
+    def test_lo_que_no_es_una_ruta_completa_se_rechaza(self):
+        for bad in (None, "", "   ", 7, ["/a"], "Videos", "./Videos", "a" * 2000, str(self.home / "a\nb"), str(self.home / "a\x00b")):
+            self.rejected(bad)
+        self.assertIn("ruta completa", self.rejected("Videos/Cursos"))
+
+    def test_nada_de_carpetas_ocultas(self):
+        # Ahí viven la configuración y los arranques automáticos de los programas.
+        for hidden in (".config/autostart", ".ssh", ".local/bin", "Vídeos/.oculta", ".bashrc.d"):
+            self.assertIn("oculta", self.rejected(str(self.home / hidden)), msg=hidden)
+
+    @unittest.skipUnless(POSIX, "rutas de Linux y macOS")
+    def test_ni_dando_un_rodeo_ni_por_un_enlace(self):
+        self.assertIn("oculta", self.rejected(str(self.home / "Vídeos" / ".." / ".ssh")))
+        (self.home / ".secreto").mkdir()
+        (self.home / "Atajo").symlink_to(self.home / ".secreto")
+        self.assertIn("oculta", self.rejected(str(self.home / "Atajo")), "cuenta la carpeta a la que se llega")
+        with as_platform("linux"):
+            (self.home / "Sistema").symlink_to("/etc")
+            self.assertIn("sistema", self.rejected(str(self.home / "Sistema")))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "rutas de Linux")
+    def test_en_linux_nada_del_sistema_pero_si_discos_montados(self):
+        with as_platform("linux"):
+            for system in ("/", "/etc", "/usr/share/cosas", "/var/lib", "/tmp/descargas", "/run/user/1000/x", "/opt/app", "/root"):
+                self.assertIn("sistema", self.rejected(system), msg=system)
+            for fine in ("/run/media/alguien/USB/Vídeos", "/mnt/datos/cine", "/media/disco/cursos", "/datos/vídeos"):
+                self.assertEqual(host.check_folder(fine), Path(fine), msg=fine)
+
+    @unittest.skipUnless(POSIX, "se simula con rutas de barra")
+    def test_en_macos_solo_la_carpeta_personal_y_los_volumenes(self):
+        with as_platform("mac"):
+            self.assertEqual(host.check_folder(str(self.home / "Movies" / "Cursos")), self.home / "Movies" / "Cursos")
+            self.assertIn("sistema", self.rejected(str(self.home / "Library" / "LaunchAgents")))
+            self.assertIn("sistema", self.rejected("/Applications"))
+            self.assertIn("sistema", self.rejected("/Volumes"))
+            if sys.platform == "darwin" or not Path("/Volumes").exists():
+                self.assertEqual(host.check_folder("/Volumes/Disco/Cine"), Path("/Volumes/Disco/Cine"))
+
+    def test_en_windows_nada_de_windows_ni_de_los_programas(self):
+        system = self.home.parent / "Windows"
+        programs = self.home.parent / "Program Files"
+        os.environ.update(SystemRoot=str(system), ProgramFiles=str(programs), APPDATA=str(self.home / "AppData" / "Roaming"))
+        with as_platform("win"):
+            self.assertIn("sistema", self.rejected(str(system / "System32")))
+            self.assertIn("sistema", self.rejected(str(programs)))
+            self.assertIn("sistema", self.rejected(str(self.home / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu")))
+            self.assertEqual(host.check_folder(str(self.home / "Videos")), self.home / "Videos")
+            self.assertEqual(host.check_folder(str(self.home.parent / "Disco D" / "Cine")), self.home.parent / "Disco D" / "Cine")
+
+    def test_se_crea_si_no_existe_y_tiene_que_poderse_escribir(self):
+        target = self.home / "Vídeos" / "Curso nuevo"
+        self.assertEqual(host.prepare_folder(str(target)), target)
+        self.assertTrue(target.is_dir())
+        (self.home / "nota.txt").write_text("hola")
+        with self.assertRaises(host.Invalid) as caught:
+            host.prepare_folder(str(self.home / "nota.txt"))
+        self.assertIn("archivo", str(caught.exception))
+        if POSIX and os.geteuid() != 0:
+            locked = self.home / "Cerrada"
+            locked.mkdir()
+            locked.chmod(0o500)
+            try:
+                with self.assertRaises(host.Invalid) as caught:
+                    host.prepare_folder(str(locked))
+                self.assertIn("permiso", str(caught.exception))
+            finally:
+                locked.chmod(0o700)
+
+    def host_with(self, out: Path, recent=()) -> "host.Host":
+        instance = host.Host.__new__(host.Host)
+        instance.config = {"outDir": out, "recentDirs": list(recent)}
+        return instance
+
+    def test_cambiarla_se_apunta_sin_tocar_el_resto_de_la_configuracion(self):
+        with as_platform("linux"):
+            config = host.config_path()
+            config.parent.mkdir(parents=True)
+            config.write_text(json.dumps({"outDir": str(self.home / "Videos"), "ytDlp": "/opt/yt-dlp", "sandbox": False}))
+            instance = self.host_with(self.home / "Videos")
+
+            instance.use_folder(str(self.home / "Cine"))
+            saved = json.loads(config.read_text(encoding="utf-8"))
+            self.assertEqual(saved["outDir"], str(self.home / "Cine"))
+            self.assertEqual(saved["recentDirs"], [str(self.home / "Videos")])
+            self.assertEqual((saved["ytDlp"], saved["sandbox"]), ("/opt/yt-dlp", False), "lo demás sigue igual")
+            self.assertEqual(instance.config["outDir"], self.home / "Cine")
+            # Lo que se lee al arrancar es lo que se guardó.
+            loaded = host.load_config()
+            self.assertEqual((loaded["outDir"], loaded["recentDirs"]), (self.home / "Cine", [self.home / "Videos"]))
+            self.assertEqual([p.name for p in config.parent.iterdir()], ["config.json"], "sin temporales olvidados")
+
+    def test_las_anteriores_se_recuerdan_sin_repetir_y_con_tope(self):
+        with as_platform("linux"):
+            instance = self.host_with(self.home / "A")
+            for name in ("B", "C", "A", "D", "E", "F", "G", "H"):
+                instance.use_folder(str(self.home / name))
+            self.assertEqual(instance.config["outDir"], self.home / "H")
+            recent = [p.name for p in instance.config["recentDirs"]]
+            self.assertEqual(recent, ["G", "F", "E", "D", "A"])
+            self.assertEqual(len(recent), host.MAX_RECENT_DIRS)
+            # Elegir la que ya está no cambia nada.
+            instance.use_folder(str(self.home / "H"))
+            self.assertEqual([p.name for p in instance.config["recentDirs"]], recent)
+
+    def test_una_carpeta_que_no_vale_no_cambia_nada(self):
+        with as_platform("linux"), mock.patch.object(host, "send") as send:
+            instance = self.host_with(self.home / "Videos")
+            instance.set_folder({"type": "set-folder", "id": "p1", "path": str(self.home / ".ssh")})
+            reply = send.call_args[0][0]
+            self.assertEqual((reply["type"], reply["id"], reply["ok"]), ("folder", "p1", False))
+            self.assertIn("oculta", reply["error"])
+            self.assertEqual(reply["outDir"], str(self.home / "Videos"), "sigue la de antes")
+            self.assertFalse(host.config_path().exists())
+            self.assertFalse((self.home / ".ssh").exists(), "ni siquiera se crea")
+
+            instance.set_folder({"type": "set-folder", "id": "p2", "path": str(self.home / "Cine")})
+            reply = send.call_args[0][0]
+            self.assertEqual((reply["ok"], reply["outDir"], reply["recentDirs"]), (True, str(self.home / "Cine"), [str(self.home / "Videos")]))
+            self.assertGreater(reply["freeBytes"], 0)
+            with self.assertRaises(host.Invalid):
+                instance.set_folder({"type": "set-folder", "id": "no vale", "path": str(self.home)})
+
+    def test_espacio_libre(self):
+        self.assertGreater(host.free_bytes(self.home / "aún" / "no" / "existe"), 0)
+
+
+class Documents(unittest.TestCase):
+    def test_solo_formatos_de_documento_conocidos(self):
+        self.assertIsNone(host.document_format({"url": "https://a.test/v"}))
+        self.assertEqual(host.document_format({"document": {"format": "pdf"}}), "pdf")
+        self.assertEqual(host.document_format({"document": {"format": "pptx"}}), "pptx")
+        for bad in ({"format": "exe"}, {"format": "sh"}, {"format": "pptm"}, {"format": "PDF"}, {"format": "../pdf"}, {}, "pdf", ["pdf"], True):
+            with self.assertRaises(host.Invalid, msg=repr(bad)):
+                host.document_format({"document": bad})
+        for risky in ("exe", "bat", "sh", "desktop", "html", "js", "pptm", "docm", "xlsm", "zip"):
+            self.assertNotIn(risky, host.DOCUMENT_FORMATS)
+
+    def test_reconoce_cada_tipo_por_como_empieza(self):
+        self.assertTrue(host.looks_like("pdf", b"%PDF-1.7\n..."))
+        self.assertTrue(host.looks_like("pdf", b"\n\n  %PDF-1.4"), "un PDF puede traer relleno delante")
+        self.assertFalse(host.looks_like("pdf", b"<!doctype html><title>Inicia sesion</title>"))
+        self.assertTrue(host.looks_like("pptx", b"PK\x03\x04resto"))
+        self.assertFalse(host.looks_like("pptx", b"%PDF-1.7"))
+        self.assertTrue(host.looks_like("ppt", bytes.fromhex("d0cf11e0a1b11ae1") + b"..."))
+        self.assertFalse(host.looks_like("doc", b"PK\x03\x04"))
+        self.assertFalse(host.looks_like("pdf", b""))
+
+    def test_las_cookies_acompanan_solo_a_su_sitio(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = Path(tmp) / "cookies.txt"
+            jar.write_text(host.netscape_cookies([
+                {"name": "sid", "value": "abc", "domain": "academia.test", "path": "/", "hostOnly": True, "httpOnly": True, "secure": True},
+                {"name": "pref", "value": "es", "domain": ".academia.test", "path": "/"},
+                {"name": "aula", "value": "7", "domain": "academia.test", "path": "/curso", "hostOnly": True},
+                {"name": "vieja", "value": "x", "domain": "academia.test", "path": "/", "hostOnly": True, "expirationDate": 1000},
+                {"name": "ajena", "value": "no", "domain": "banco.test", "path": "/", "hostOnly": True},
+                {"name": "local", "value": "1", "domain": "127.0.0.1", "path": "/", "hostOnly": True, "secure": True},
+            ]), encoding="utf-8")
+            entries = host.cookie_entries(str(jar))
+        header = lambda url: host.cookie_header(entries, url, now=2_000_000_000)  # noqa: E731
+        self.assertEqual(header("https://academia.test/curso/apuntes.pdf"), "aula=7; sid=abc; pref=es")
+        self.assertEqual(header("https://academia.test/otra"), "sid=abc; pref=es")
+        self.assertEqual(header("https://academia.test/cursos"), "sid=abc; pref=es", "/curso no es /cursos")
+        self.assertEqual(header("https://cdn.academia.test/a.pdf"), "pref=es", "las de un solo host no van al subdominio")
+        self.assertEqual(header("http://academia.test/a.pdf"), "pref=es", "las seguras no van por http")
+        self.assertIsNone(header("https://otro.test/a.pdf"))
+        self.assertIsNone(header("https://malacademia.test/a.pdf"), "un dominio que solo acaba igual no es el mismo")
+        self.assertEqual(header("https://banco.test/"), "ajena=no")
+        self.assertEqual(header("http://127.0.0.1:8080/a.pdf"), "local=1", "el propio equipo cuenta como seguro")
+        self.assertEqual(host.cookie_entries(None), [])
+
+    def test_las_cookies_que_pone_un_salto_valen_para_el_siguiente(self):
+        entries: list = []
+        host.remember_cookies(entries, "https://docs.academia.test/export/1", [
+            "permiso=si; Path=/; Secure; HttpOnly",
+            "amplia=1; Domain=.academia.test; Path=/",
+            "robada=1; Domain=banco.test",
+            "sin-valor",
+        ])
+        header = lambda url: host.cookie_header(entries, url, now=0)  # noqa: E731
+        self.assertEqual(header("https://docs.academia.test/descarga"), "permiso=si; amplia=1")
+        self.assertEqual(header("https://cdn.academia.test/x"), "amplia=1")
+        self.assertIsNone(header("https://banco.test/"), "un sitio no pone cookies a otro")
+        # Y las puede retirar.
+        host.remember_cookies(entries, "https://docs.academia.test/export/1", ["permiso=; Path=/; Max-Age=0"])
+        self.assertEqual(header("https://docs.academia.test/descarga"), "amplia=1")
+
+    def test_dice_que_paso_cuando_el_sitio_no_deja(self):
+        self.assertIn("iniciar sesión", host.http_error_text(403))
+        self.assertIn("404", host.http_error_text(404))
+        self.assertIn("500", host.http_error_text(500))
+
+
+PDF = b"%PDF-1.4\n" + b"contenido de prueba " * 4000 + b"\n%%EOF\n"
+PPTX = b"PK\x03\x04" + bytes(range(256)) * 300
+
+
+class DocumentServer(http.server.BaseHTTPRequestHandler):
+    """Un sitio de prueba: documentos, uno tras iniciar sesión, redirecciones y trampas."""
+
+    seen: list = []
+
+    def log_message(self, *_args):
+        pass
+
+    def reply(self, status, body=b"", content_type="application/octet-stream", **headers):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        for name, value in headers.items():
+            self.send_header(name.replace("_", "-"), value)
+        if "Content_Length" not in headers:
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+    def do_GET(self):
+        cookie = self.headers.get("Cookie", "")
+        DocumentServer.seen.append({"path": self.path, "cookie": cookie, "referer": self.headers.get("Referer"), "agent": self.headers.get("User-Agent")})
+        if self.path == "/apuntes.pdf":
+            self.reply(200, PDF, "application/pdf")
+        elif self.path == "/descarga?id=5":
+            self.reply(200, PPTX, "application/octet-stream")
+        elif self.path == "/privado/tema.pdf":
+            if "sesion=valida" in cookie:
+                self.reply(200, PDF, "application/pdf")
+            else:
+                self.reply(403, b"No", "text/plain")
+        elif self.path == "/ir":
+            self.reply(302, Location="/pase", Set_Cookie="pase=1; Path=/")
+        elif self.path == "/pase":
+            if "pase=1" in cookie:
+                self.reply(307, Location="/apuntes.pdf")
+            else:
+                self.reply(403)
+        elif self.path == "/bucle":
+            self.reply(302, Location="/bucle")
+        elif self.path == "/a-un-archivo":
+            self.reply(302, Location="file:///etc/passwd")
+        elif self.path == "/login.pdf":
+            self.reply(200, b"<!doctype html><title>Inicia sesion</title>" + b" " * 2000, "text/html; charset=utf-8")
+        elif self.path == "/disfrazado.pdf":
+            self.reply(200, b"<html><body>Inicia sesion</body></html>" + b" " * 2000, "application/pdf")
+        elif self.path == "/otro.pdf":
+            self.reply(200, PPTX, "application/pdf")
+        elif self.path == "/cortado.pdf":
+            self.reply(200, PDF[:5000], "application/pdf", Content_Length=str(len(PDF)))
+        elif self.path == "/vacio.pdf":
+            self.reply(200, b"", "application/pdf")
+        else:
+            self.reply(404, b"No existe", "text/plain")
+
+
+class Fetching(unittest.TestCase):
+    """La descarga de un documento, contra un servidor de verdad en este equipo."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DocumentServer)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.work = Path(self._tmp.name)
+        DocumentServer.seen.clear()
+        self.progress: list = []
+        # Sin el proxy que pueda tener el equipo: el servidor está aquí mismo.
+        patcher = mock.patch.dict(os.environ, {"no_proxy": "*", "NO_PROXY": "*"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def fetch(self, path, kind="pdf", **extra):
+        spec = {"url": self.base + path, "format": kind, "dest": str(self.work / f"doc.{kind}"), **extra}
+        return host.fetch_document(spec, lambda done, total: self.progress.append((done, total)))
+
+    def failure(self, path, kind="pdf", **extra) -> str:
+        with self.assertRaises(host.FetchError) as caught:
+            self.fetch(path, kind, **extra)
+        self.assertEqual(list(self.work.iterdir()), [], "un fallo no deja nada a medias")
+        return str(caught.exception)
+
+    def test_baja_un_pdf_y_va_diciendo_cuanto_lleva(self):
+        path = self.fetch("/apuntes.pdf", headers={"referer": "https://academia.test/clase/1", "userAgent": "Mozilla/5.0 Prueba"})
+        self.assertEqual(Path(path).read_bytes(), PDF)
+        self.assertEqual([p.name for p in self.work.iterdir()], ["doc.pdf"], "sin restos .part")
+        self.assertEqual(self.progress[-1], (len(PDF), len(PDF)))
+        self.assertEqual(self.progress, sorted(self.progress))
+        request = DocumentServer.seen[-1]
+        self.assertEqual((request["referer"], request["agent"], request["cookie"]), ("https://academia.test/clase/1", "Mozilla/5.0 Prueba", ""))
+
+    def test_una_direccion_sin_extension_tambien(self):
+        self.assertEqual(Path(self.fetch("/descarga?id=5", "pptx")).read_bytes(), PPTX)
+
+    def test_con_la_sesion_del_usuario(self):
+        self.assertIn("iniciar sesión", self.failure("/privado/tema.pdf"))
+        jar = self.work.parent / "cookies.txt"
+        jar.write_text(host.netscape_cookies([{"name": "sesion", "value": "valida", "domain": "127.0.0.1", "path": "/", "hostOnly": True, "httpOnly": True}]))
+        try:
+            self.assertEqual(Path(self.fetch("/privado/tema.pdf", cookies=str(jar))).read_bytes(), PDF)
+        finally:
+            jar.unlink()
+
+    def test_sigue_redirecciones_con_las_cookies_que_ponen(self):
+        self.assertEqual(Path(self.fetch("/ir")).read_bytes(), PDF)
+        self.assertEqual([r["path"] for r in DocumentServer.seen], ["/ir", "/pase", "/apuntes.pdf"])
+
+    def test_pero_no_sin_fin_ni_fuera_de_http(self):
+        self.assertIn("demasiadas veces", self.failure("/bucle"))
+        self.assertEqual(len(DocumentServer.seen), host.MAX_REDIRECTS + 1)
+        self.assertIn("no se puede descargar", self.failure("/a-un-archivo"))
+
+    def test_una_pagina_web_no_es_un_documento(self):
+        self.assertEqual(self.failure("/login.pdf"), host.HTML_INSTEAD)
+        self.assertEqual(self.failure("/disfrazado.pdf"), host.HTML_INSTEAD, "aunque el sitio diga que es un PDF")
+        self.assertIn("no es un archivo PDF", self.failure("/otro.pdf"))
+        self.assertIn("no es un archivo PDF", self.failure("/vacio.pdf"))
+
+    def test_errores_del_sitio_y_cortes(self):
+        self.assertIn("404", self.failure("/no-existe.pdf"))
+        self.assertIn("se cortó", self.failure("/cortado.pdf"))
+
+    def test_lo_que_no_es_http_ni_un_formato_conocido_no_se_intenta(self):
+        for spec in ({"url": "file:///etc/passwd", "format": "pdf", "dest": "x"}, {"url": self.base + "/apuntes.pdf", "format": "exe", "dest": "x"},
+                     {"url": self.base + "/apuntes.pdf", "format": "pdf"}):  # fmt: skip
+            with self.assertRaises(host.FetchError, msg=repr(spec)):
+                host.fetch_document(spec, lambda *_: None)
+        self.assertEqual(DocumentServer.seen, [])
+
+    def test_sin_servidor_lo_dice(self):
+        closed = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DocumentServer)
+        port = closed.server_address[1]
+        closed.server_close()
+        with self.assertRaises(host.FetchError) as caught:
+            host.fetch_document({"url": f"http://127.0.0.1:{port}/a.pdf", "format": "pdf", "dest": str(self.work / "a.pdf")}, lambda *_: None)
+        self.assertIn("No se pudo conectar", str(caught.exception))
+
+    def child(self, spec, sandboxed=False):
+        """Lanza `--fetch` como lo lanza el ayudante y devuelve (código, líneas)."""
+        config = {"sandboxed": sandboxed, "bwrap": shutil.which("bwrap")}
+        command, visible = host.fetch_runner(config)
+        if sandboxed:
+            command = host.sandbox_command(config["bwrap"], self.work, None, visible) + command
+        env = {**os.environ, "no_proxy": "*", "NO_PROXY": "*"}
+        result = subprocess.run(command, input=json.dumps(spec), capture_output=True, text=True, encoding="utf-8", timeout=60, env=env)
+        return result.returncode, result.stdout.splitlines()
+
+    def test_en_un_proceso_aparte_habla_como_yt_dlp(self):
+        dest = self.work / "Tema 1.pdf"
+        code, lines = self.child({"url": self.base + "/apuntes.pdf", "format": "pdf", "dest": str(dest)})
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(lines[-1], host.FILE_PREFIX + str(dest))
+        last = host.parse_progress(next(line for line in reversed(lines) if line.startswith(host.PROGRESS_PREFIX)))
+        self.assertEqual((last["percent"], last["downloadedBytes"], last["totalBytes"]), (100.0, len(PDF), len(PDF)))
+        self.assertEqual(dest.read_bytes(), PDF)
+
+        code, lines = self.child({"url": self.base + "/login.pdf", "format": "pdf", "dest": str(dest.with_name("otro.pdf"))})
+        self.assertEqual((code, lines), (1, ["ERROR: " + host.HTML_INSTEAD]))
+        code, lines = self.child(["no", "es", "una", "petición"])
+        self.assertEqual((code, lines), (1, ["ERROR: Petición ilegible"]))
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and host.sandbox_usable(shutil.which("bwrap")), "hace falta bubblewrap")
+    def test_aislado_solo_puede_escribir_en_su_carpeta_de_trabajo(self):
+        dest = self.work / "aislado.pdf"
+        code, lines = self.child({"url": self.base + "/apuntes.pdf", "format": "pdf", "dest": str(dest)}, sandboxed=True)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(dest.read_bytes(), PDF)
+        # Fuera de ella no deja nada, ni en la carpeta personal ni junto a la de trabajo: lo que
+        # ve ahí dentro es una copia vacía en memoria, que desaparece con él.
+        for outside in (Path.home() / "offloader-prueba-fuera.pdf", self.work.parent / "offloader-prueba-fuera.pdf"):
+            self.child({"url": self.base + "/apuntes.pdf", "format": "pdf", "dest": str(outside)}, sandboxed=True)
+            self.assertFalse(outside.exists(), outside)
+        # Y lo que hay en la carpeta personal no lo ve: ni siquiera sabe qué carpetas tiene.
+        command = host.sandbox_command(shutil.which("bwrap"), self.work, None, host.fetch_runner({"sandboxed": True})[1])
+        listing = subprocess.run(command + ["ls", "-A", str(Path.home())], capture_output=True, text=True, timeout=30)
+        seen = set(listing.stdout.split())
+        self.assertFalse(seen & {".ssh", ".config", ".mozilla", "Documents", "Videos"}, seen)
+
+    def test_con_que_se_lanza(self):
+        plain = host.fetch_runner({"sandboxed": False})
+        self.assertEqual(plain, ([sys.executable, "-I", host.own_script(), "--fetch"], []))
+        command, visible = host.fetch_runner({"sandboxed": True})
+        self.assertIn(host.own_script(), visible, "dentro del sandbox el script se destapa en solo lectura")
+        # Con el Python en la carpeta personal (pyenv, mise…) se usa el del sistema, o no se puede.
+        with mock.patch.object(host.sys, "executable", str(Path.home() / ".pyenv" / "bin" / "python3")):
+            with mock.patch.object(host, "SYSTEM_PYTHONS", ()):
+                self.assertIsNone(host.fetch_runner({"sandboxed": True}))
+            if POSIX and os.path.isfile("/usr/bin/python3"):
+                self.assertEqual(host.fetch_runner({"sandboxed": True})[0][0], "/usr/bin/python3")
+
+
+class Queue(unittest.TestCase):
+    def test_como_mucho_tres_a_la_vez_y_por_orden_de_llegada(self):
+        slots = host.Slots(2)
+        order: list = []
+        release = threading.Event()
+
+        def job(name):
+            if slots.acquire(name, lambda: False, lambda: order.append(f"{name} espera")):
+                order.append(f"{name} entra")
+                release.wait(5)
+                slots.release()
+
+        threads = []
+        for name in ("a", "b", "c", "d"):
+            thread = threading.Thread(target=job, args=(name,))
+            thread.start()
+            threads.append(thread)
+            time.sleep(0.15)
+        self.assertEqual(order, ["a entra", "b entra", "c espera", "d espera"])
+        self.assertEqual((slots.active, len(slots.waiting)), (2, 2))
+        release.set()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(order[4:], ["c entra", "d entra"])
+        self.assertEqual((slots.active, slots.waiting), (0, []))
+
+    def test_cancelar_mientras_espera_suelta_el_turno(self):
+        slots = host.Slots(1)
+        self.assertTrue(slots.acquire("a", lambda: False))
+        cancelled = threading.Event()
+        result: list = []
+        waiter = threading.Thread(target=lambda: result.append(slots.acquire("b", cancelled.is_set)))
+        waiter.start()
+        time.sleep(0.2)
+        cancelled.set()
+        waiter.join(5)
+        self.assertEqual(result, [False])
+        self.assertEqual((slots.active, slots.waiting), (1, []))
+        slots.release()
+        self.assertTrue(slots.acquire("c", lambda: False))
+
+    def start(self, instance, **extra):
+        with mock.patch.object(host, "send") as send, mock.patch.object(host.Download, "start"):
+            instance.start({"type": "download", "id": f"j{len(instance.downloads)}-{len(extra)}-{time.monotonic_ns()}", "url": "https://a.test/v", **extra})
+        return send.call_args[0][0] if send.called else None
+
+    def busy_host(self, alive: int) -> "host.Host":
+        instance = host.Host.__new__(host.Host)
+        instance.config = {**CONFIG, "sandboxed": False}
+        instance._probe = {"version": "1", "crypto": True}
+        instance.slots = host.Slots(host.MAX_ACTIVE_DOWNLOADS)
+        instance.fetcher = (["python3"], [])
+        instance.downloads = {f"vivo{n}": mock.Mock(is_alive=lambda: True) for n in range(alive)}
+        return instance
+
+    def test_sin_pedir_cola_la_cuarta_se_rechaza_como_siempre(self):
+        instance = self.busy_host(host.MAX_ACTIVE_DOWNLOADS)
+        error = self.start(instance)
+        self.assertEqual(error["type"], "error")
+        self.assertIn("3 descargas en marcha", error["message"])
+
+    def test_pidiendo_cola_espera_su_turno_hasta_un_tope(self):
+        instance = self.busy_host(host.MAX_ACTIVE_DOWNLOADS)
+        self.assertIsNone(self.start(instance, queue=True))
+        self.assertEqual(len(instance.downloads), host.MAX_ACTIVE_DOWNLOADS + 1)
+        full = self.busy_host(host.MAX_ACTIVE_DOWNLOADS + host.MAX_QUEUED_DOWNLOADS)
+        self.assertIn("demasiadas descargas en cola", self.start(full, queue=True)["message"])
+
+    def test_un_documento_no_necesita_yt_dlp_pero_si_un_formato_valido(self):
+        instance = self.busy_host(0)
+        instance.config["ytDlp"] = None
+        self.assertIn("yt-dlp", self.start(instance)["message"])
+        self.assertIsNone(self.start(instance, document={"format": "pdf"}))
+        self.assertIn("no se puede descargar", self.start(instance, document={"format": "exe"})["message"])
+        instance.fetcher = None
+        self.assertEqual(self.start(instance, document={"format": "pdf"})["message"], host.NO_FETCH_HINT)
+
+    def test_solo_se_avisa_de_la_cola_a_quien_la_pidio(self):
+        with mock.patch.object(host, "send") as send:
+            host.Download(CONFIG, {"id": "a", "queue": True}, host.Slots(1))._queued()
+            self.assertEqual(send.call_args[0][0], {"type": "progress", "id": "a", "stage": "queued"})
+            send.reset_mock()
+            host.Download(CONFIG, {"id": "b"}, host.Slots(1))._queued()
+            send.assert_not_called()
+
+
+class Picker(unittest.TestCase):
+    """El diálogo de carpetas del sistema: con qué se abre y cómo se entiende su respuesta."""
+
+    def setUp(self):
+        self._env = dict(os.environ)
+        os.environ.pop("OFFLOADER_PICKER", None)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._env)
+
+    def names(self, **available):
+        tools = available.pop("tools", ())
+        with mock.patch.object(host, "which", side_effect=lambda name: f"/usr/bin/{name}" if name in tools else None), \
+                mock.patch.object(host, "tk_usable", return_value=available.get("tk", False)), \
+                mock.patch.object(host.importlib.util, "find_spec", side_effect=lambda name: object() if available.get(name) else None), \
+                mock.patch.object(host.os.path, "isfile", return_value=True):
+            return host.picker_commands("/home/alguien/Vídeos")
+
+    def test_en_linux_primero_el_portal_y_luego_lo_que_haya(self):
+        with as_platform("linux"):
+            os.environ["XDG_CURRENT_DESKTOP"] = "Hyprland"
+            found = self.names(gi=True, tools=("zenity", "kdialog"), tk=True)
+            self.assertEqual([name for name, _ in found], ["portal", "zenity", "kdialog", "tk"])
+            self.assertEqual(found[0][1][1:], ["-I", host.own_script(), "--pick", "portal", "/home/alguien/Vídeos"])
+            self.assertEqual(found[1][1], ["/usr/bin/zenity", "--file-selection", "--directory", "--title", host.PICK_TITLE,
+                                           "--filename", "/home/alguien/Vídeos" + os.sep])  # fmt: skip
+            self.assertEqual(found[2][1][-2:], ["--getexistingdirectory", "/home/alguien/Vídeos"])
+            os.environ["XDG_CURRENT_DESKTOP"] = "KDE"
+            self.assertEqual([name for name, _ in self.names(tools=("zenity", "kdialog"))], ["kdialog", "zenity"])
+            self.assertEqual(self.names(), [], "sin nada instalado no hay diálogo: se escribe la ruta")
+
+    def test_en_macos_y_windows_el_del_sistema(self):
+        with as_platform("mac"):
+            found = self.names(tk=True)
+            self.assertEqual([name for name, _ in found], ["osascript", "tk"])
+            command = found[0][1]
+            self.assertEqual(command[0], "/usr/bin/osascript")
+            # La carpeta y el título van como argumentos, nunca dentro del texto del guion.
+            self.assertEqual(command[-2:], ["/home/alguien/Vídeos", host.PICK_TITLE])
+            self.assertFalse(any("alguien" in part for part in command[:-2]))
+        with as_platform("win"):
+            os.environ["SystemRoot"] = r"C:\Windows"
+            found = self.names(tk=True)
+            self.assertEqual([name for name, _ in found], ["tk", "powershell"])
+            self.assertEqual(found[1][1][-1], host.POWERSHELL_PICK)
+            self.assertNotIn("alguien", host.POWERSHELL_PICK)
+            self.assertEqual([name for name, _ in self.names()], ["powershell"])
+
+    def test_se_puede_forzar_una_forma_para_las_pruebas(self):
+        with as_platform("linux"):
+            os.environ["OFFLOADER_PICKER"] = "zenity"
+            self.assertEqual([name for name, _ in self.names(gi=True, tools=("zenity", "kdialog"))], ["zenity"])
+
+    def test_como_se_entiende_el_final_de_cada_dialogo(self):
+        outcome = host.picker_outcome
+        self.assertEqual(outcome("zenity", 0, "/home/a/Cine\n", ""), ("ok", "/home/a/Cine"))
+        self.assertEqual(outcome("zenity", 0, " /home/a/Con espacio \r\n", ""), ("ok", " /home/a/Con espacio "))
+        self.assertEqual(outcome("zenity", 1, "", ""), ("cancelled", ""))
+        self.assertEqual(outcome("zenity", 1, "", "Gtk-WARNING: cannot open display: "), ("unavailable", ""))
+        self.assertEqual(outcome("zenity", 127, "", ""), ("unavailable", ""))
+        self.assertEqual(outcome("portal", 1, "", ""), ("cancelled", ""))
+        self.assertEqual(outcome("portal", 3, "", ""), ("unavailable", ""))
+        self.assertEqual(outcome("osascript", 1, "", "execution error: User canceled. (-128)"), ("cancelled", ""))
+        self.assertEqual(outcome("osascript", 1, "", "syntax error"), ("unavailable", ""))
+        self.assertEqual(outcome("powershell", 1, "", ""), ("cancelled", ""))
+        self.assertEqual(outcome("tk", 0, "", ""), ("cancelled", ""))
+
+    @unittest.skipUnless(POSIX, "el diálogo de mentira es un guion de shell")
+    def test_abre_el_dialogo_y_prueba_el_siguiente_si_uno_no_funciona(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            chosen = Path(tmp) / "Elegida con espacios y ñ"
+            broken = Path(tmp) / "roto"
+            broken.write_text("#!/bin/sh\necho 'cannot open display' >&2\nexit 1\n")
+            working = Path(tmp) / "bueno"
+            working.write_text(f"#!/bin/sh\nsleep 0.3\nprintf '%s\\n' \"$OFFLOADER_PICK_START -> {chosen}\"\n")
+            cancel = Path(tmp) / "cancela"
+            cancel.write_text("#!/bin/sh\nexit 1\n")
+            for script in (broken, working, cancel):
+                script.chmod(0o755)
+            beats: list = []
+            holder: dict = {}
+            with mock.patch.object(host, "picker_commands", return_value=[("zenity", [str(broken)]), ("zenity", [str(working)])]), \
+                    mock.patch.object(host, "HEARTBEAT_INTERVAL", 0.1):
+                self.assertEqual(host.run_picker("/inicio", lambda: beats.append(1), holder), ("ok", f"/inicio -> {chosen}"))
+            self.assertGreaterEqual(len(beats), 1, "mientras está abierto se avisa de que sigue esperando")
+            self.assertIsNone(holder["process"])
+            with mock.patch.object(host, "picker_commands", return_value=[("zenity", [str(cancel)]), ("zenity", [str(working)])]):
+                self.assertEqual(host.run_picker("/inicio"), ("cancelled", ""), "cancelar no abre otro diálogo")
+            with mock.patch.object(host, "picker_commands", return_value=[("zenity", [str(broken)]), ("kdialog", ["/no/existe"])]):
+                self.assertEqual(host.run_picker("/inicio"), ("unavailable", ""))
+
+    def picking_host(self, home: Path) -> "host.Host":
+        instance = host.Host.__new__(host.Host)
+        instance.config = {"outDir": home / "Videos", "recentDirs": []}
+        instance._pick_lock = threading.Lock()
+        instance._picking = False
+        instance._picker = {"process": None}
+        return instance
+
+    def test_lo_elegido_en_el_dialogo_tambien_se_valida(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"HOME": tmp, "USERPROFILE": tmp, "XDG_CONFIG_HOME": str(Path(tmp) / ".config")}), \
+                as_platform("linux"), mock.patch.object(host, "send") as send:
+            home = Path(os.path.realpath(tmp))
+            instance = self.picking_host(home)
+            answers = iter([("ok", str(home / "Cine")), ("ok", str(home / ".ssh")), ("cancelled", ""), ("unavailable", "")])
+            with mock.patch.object(host, "run_picker", side_effect=lambda *_a, **_k: next(answers)):
+                replies = []
+                for request in ("p1", "p2", "p3", "p4"):
+                    instance._pick(request)
+                    replies.append(send.call_args[0][0])
+            self.assertEqual((replies[0]["ok"], replies[0]["outDir"]), (True, str(home / "Cine")))
+            self.assertEqual(replies[1]["ok"], False)
+            self.assertIn("oculta", replies[1]["error"])
+            self.assertEqual((replies[2]["ok"], replies[2].get("cancelled")), (False, True))
+            self.assertEqual(replies[3]["error"], host.NO_PICKER_HINT)
+            self.assertEqual(replies[3]["outDir"], str(home / "Cine"), "un diálogo que no se abre no cambia la carpeta")
+            self.assertFalse(instance._picking)
+
+    def test_solo_un_dialogo_a_la_vez(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(host, "send") as send:
+            instance = self.picking_host(Path(tmp))
+            instance._picking = True
+            instance.pick_folder({"type": "pick-folder", "id": "p1"})
+            self.assertIn("Ya hay un diálogo", send.call_args[0][0]["error"])
+            with self.assertRaises(host.Invalid):
+                instance.pick_folder({"type": "pick-folder", "id": "../x"})
+
+
+# Un portal de escritorio de mentira: contesta a `OpenFile` lo que se le diga y apunta qué se le pidió.
+FAKE_PORTAL = r"""
+import json
+import sys
+
+from gi.repository import Gio, GLib
+
+XML = (
+    '<node><interface name="org.freedesktop.portal.FileChooser"><method name="OpenFile">'
+    '<arg type="s" name="parent_window" direction="in"/><arg type="s" name="title" direction="in"/>'
+    '<arg type="a{sv}" name="options" direction="in"/><arg type="o" name="handle" direction="out"/>'
+    "</method></interface></node>"
+)
+answer, record = sys.argv[1], sys.argv[2]
+loop = GLib.MainLoop()
+
+
+def on_call(connection, sender, _path, _interface, _method, parameters, invocation):
+    _parent, title, options = parameters.unpack()
+    token = options.get("handle_token", "sin-token")
+    folder = bytes(options.get("current_folder", [])).rstrip(b"\0").decode()
+    with open(record, "w", encoding="utf-8") as handle:
+        json.dump({"title": title, "directory": options.get("directory"), "folder": folder}, handle)
+    path = "/org/freedesktop/portal/desktop/request/" + sender.lstrip(":").replace(".", "_") + "/" + token
+    if answer.startswith("antiguo:"):
+        path = "/org/freedesktop/portal/desktop/request/antiguo/1"
+    invocation.return_value(GLib.Variant("(o)", (path,)))
+
+    def respond():
+        kind, _, uri = answer.partition(":")
+        code = {"cancelar": 1, "fallo": 2}.get(kind, 0)
+        results = {"uris": GLib.Variant("as", [uri])} if code == 0 else {}
+        connection.emit_signal(
+            sender, path, "org.freedesktop.portal.Request", "Response", GLib.Variant("(ua{sv})", (code, results))
+        )
+        return False
+
+    GLib.timeout_add(150, respond)
+
+
+def on_bus(connection, _name):
+    interface = Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0]
+    connection.register_object("/org/freedesktop/portal/desktop", interface, on_call, None, None)
+
+
+Gio.bus_own_name(
+    Gio.BusType.SESSION, "org.freedesktop.portal.Desktop", Gio.BusNameOwnerFlags.NONE,
+    on_bus, lambda *_: print("listo", flush=True), lambda *_: loop.quit(),
+)
+loop.run()
+"""
+
+# Arranca el portal de mentira y, cuando ya responde, pide la carpeta como lo hace el ayudante.
+PORTAL_RUN = r"""
+import json
+import subprocess
+import sys
+
+service, script, answer, record, start = sys.argv[1:6]
+portal = None
+if answer != "sin-portal":
+    portal = subprocess.Popen([sys.executable, "-I", service, answer, record], stdout=subprocess.PIPE, text=True)
+try:
+    if portal and portal.stdout.readline().strip() != "listo":
+        print(json.dumps({"error": "el portal de prueba no arrancó"}))
+        sys.exit(0)
+    result = subprocess.run([sys.executable, "-I", script, "--pick", "portal", start], capture_output=True, timeout=40)
+    print(json.dumps({"code": result.returncode, "out": result.stdout.decode("utf-8")}))
+finally:
+    if portal:
+        portal.kill()
+"""
+
+# Un bus de sesión aparte y sin activación de servicios: así no puede arrancar el portal de verdad.
+PRIVATE_BUS = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
+</busconfig>
+"""
+
+
+def gi_usable() -> bool:
+    try:
+        check = [sys.executable, "-I", "-c", "from gi.repository import Gio, GLib"]
+        return subprocess.run(check, capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+@unittest.skipUnless(
+    sys.platform.startswith("linux") and shutil.which("dbus-run-session") and gi_usable(),
+    "hacen falta D-Bus y python-gobject",
+)
+class Portal(unittest.TestCase):
+    """El diálogo de carpetas del escritorio, contra un portal de mentira en un bus aparte."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        for name, text in (("portal.py", FAKE_PORTAL), ("run.py", PORTAL_RUN), ("bus.conf", PRIVATE_BUS)):
+            (self.tmp / name).write_text(text, encoding="utf-8")
+        self.start = self.tmp / "Vídeos de antes"
+        self.start.mkdir()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def pick(self, answer: str) -> dict:
+        record = self.tmp / "pedido.json"
+        result = subprocess.run(
+            ["dbus-run-session", f"--config-file={self.tmp / 'bus.conf'}", "--", sys.executable, "-I", str(self.tmp / "run.py"),
+             str(self.tmp / "portal.py"), host.own_script(), answer, str(record), str(self.start)],  # fmt: skip
+            capture_output=True, text=True, encoding="utf-8", timeout=90,
+        )  # fmt: skip
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outcome = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertNotIn("error", outcome, result.stderr)
+        outcome["asked"] = json.loads(record.read_text(encoding="utf-8")) if record.exists() else None
+        return outcome
+
+    def test_devuelve_la_carpeta_elegida_y_pide_lo_que_debe(self):
+        chosen = self.tmp / "Cine con espacios y ñ"
+        chosen.mkdir()
+        outcome = self.pick("ok:" + chosen.as_uri())
+        self.assertEqual((outcome["code"], outcome["out"]), (0, str(chosen)))
+        self.assertEqual(
+            outcome["asked"],
+            {"title": host.PICK_TITLE, "directory": True, "folder": str(self.start)},
+            "pide carpetas, no archivos, y empieza en la de ahora",
+        )
+        self.assertEqual(host.picker_outcome("portal", outcome["code"], outcome["out"], ""), ("ok", str(chosen)))
+
+    def test_cancelar_un_fallo_y_un_portal_antiguo(self):
+        self.assertEqual(self.pick("cancelar:")["code"], 1)
+        self.assertEqual(self.pick("fallo:")["code"], 3, "si el portal no puede abrirlo se prueba otra forma")
+        chosen = self.tmp / "Otra"
+        chosen.mkdir()
+        outcome = self.pick("antiguo:" + chosen.as_uri())
+        self.assertEqual((outcome["code"], outcome["out"]), (0, str(chosen)), "también si contesta por otra ruta")
+
+    def test_sin_portal_no_se_queda_colgado(self):
+        outcome = self.pick("sin-portal")
+        self.assertEqual((outcome["code"], outcome["out"], outcome["asked"]), (3, "", None))
 
 
 if __name__ == "__main__":

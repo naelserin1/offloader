@@ -29,6 +29,8 @@
   --tile-file-soft: #fdeccb;
   --tile-embed: #475569;
   --tile-embed-soft: #e2e8f0;
+  --tile-pdf: #be123c;
+  --tile-pdf-soft: #ffe4e6;
   --sans: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   --mono: ui-monospace, 'JetBrains Mono', 'Cascadia Code', monospace;
 }
@@ -58,6 +60,8 @@
     --tile-file-soft: #3b2a08;
     --tile-embed: #cbd5e1;
     --tile-embed-soft: #2e3a4d;
+    --tile-pdf: #fda4af;
+    --tile-pdf-soft: #4c1d2a;
   }
 }
 
@@ -189,20 +193,22 @@ body[data-power='off'] .top {
   border-bottom: 1px solid var(--line);
 }
 
+/* Cuatro pestañas en 380 px: tienen que caber también cuando todas llevan contador. */
 .tab {
-  flex: 1;
+  flex: 1 1 auto;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 4px;
   height: 40px;
-  padding: 0 6px;
+  padding: 0 3px;
   border: 0;
   border-bottom: 2px solid transparent;
   background: none;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .tab:hover {
@@ -215,14 +221,15 @@ body[data-power='off'] .top {
 }
 
 .count {
-  min-width: 18px;
-  padding: 0 5px;
+  flex: none;
+  min-width: 17px;
+  padding: 0 4px;
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
-  line-height: 18px;
+  line-height: 17px;
   text-align: center;
 }
 
@@ -241,6 +248,7 @@ body[data-power='off'] .top {
 }
 
 body[data-tab='videos'] .panel[data-panel='videos'],
+body[data-tab='docs'] .panel[data-panel='docs'],
 body[data-tab='downloads'] .panel[data-panel='downloads'],
 body[data-tab='security'] .panel[data-panel='security'] {
   display: block;
@@ -503,6 +511,111 @@ main {
   color: var(--accent);
 }
 
+/* Idiomas de audio de un vídeo que trae varios. */
+.langs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.langs-label {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* --- Presentaciones y documentos -------------------------------------------- */
+
+.docs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.docs-error {
+  margin: 8px 16px 0;
+}
+
+.candidates.docs {
+  padding: 0 16px;
+}
+
+.candidates.docs:empty {
+  display: none;
+}
+
+/* Cada tipo de documento, su color: presentación, PDF, texto y hoja de cálculo. */
+.candidate[data-family='slides'] .tile {
+  background: var(--tile-file-soft);
+  color: var(--tile-file);
+}
+
+.candidate[data-family='pdf'] .tile {
+  background: var(--tile-pdf-soft);
+  color: var(--tile-pdf);
+}
+
+.candidate[data-family='text'] .tile {
+  background: var(--tile-dash-soft);
+  color: var(--tile-dash);
+}
+
+.candidate[data-family='sheet'] .tile {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+/* Fila compacta: icono, nombre y datos, y el botón a la derecha en la misma línea. */
+.candidate.doc {
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  align-items: center;
+  padding: 10px 0;
+}
+
+.candidate.doc .tile {
+  grid-row: auto;
+  align-self: start;
+}
+
+.doc-main {
+  min-width: 0;
+}
+
+/* Una sola línea de datos: todas las filas miden lo mismo. */
+.doc-main .meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-main .qualities {
+  margin-top: 7px;
+}
+
+/* El botón de un documento solo dice "Descargar": no necesita el ancho del de los vídeos. */
+.candidate.doc .download {
+  min-width: 100px;
+  padding-inline: 10px;
+}
+
+.candidate.doc .download:disabled {
+  cursor: default;
+}
+
+.candidate.doc button.ghost.download {
+  color: var(--muted);
+}
+
+.meta .saved {
+  color: var(--ok);
+  font-weight: 600;
+}
+
 /* Casilla "Con mi sesión". */
 .session {
   display: inline-flex;
@@ -740,6 +853,75 @@ pre {
   line-height: 1.45;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* --- Carpeta de destino ----------------------------------------------------- */
+
+.folder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 12.5px;
+}
+
+.folder svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+}
+
+.folder .folder-path {
+  flex: 0 1 auto;
+  display: flex;
+  min-width: 0;
+  color: var(--fg);
+  font-weight: 600;
+  text-align: left;
+}
+
+/* Si la ruta no cabe, se recorta la carpeta de arriba; la final se lee entera mientras se pueda. */
+.folder-path .parent,
+.folder-path .leaf {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+.folder-path .parent {
+  flex: 0 1 auto;
+  min-width: 2ch;
+}
+
+.folder-path .leaf {
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+
+.folder-free {
+  flex: 1 1 auto;
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.folder-free.warn {
+  color: var(--warn);
+}
+
+.folder-note {
+  margin: 0;
+  padding: 0 16px 8px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.folder-note.warn {
+  color: var(--warn);
 }
 
 /* --- Pie -------------------------------------------------------------------- */

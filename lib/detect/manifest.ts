@@ -32,6 +32,15 @@ function resolve(uri: string, base: string): string | null {
   }
 }
 
+const LANGUAGE = /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/;
+const MAX_AUDIO_LANGS = 8;
+
+/** Idiomas de las pistas de audio, sin repetir. Solo cuenta si hay más de uno entre los que elegir. */
+function tidyLangs(langs: string[]): string[] | undefined {
+  const clean = [...new Set(langs.map((lang) => lang.trim().toLowerCase()).filter((lang) => LANGUAGE.test(lang)))];
+  return clean.length > 1 ? clean.slice(0, MAX_AUDIO_LANGS) : undefined;
+}
+
 /** Mayor calidad primero, sin repetidos. */
 function tidyVariants(variants: Variant[]): Variant[] {
   const seen = new Set<string>();
@@ -52,6 +61,7 @@ export function parseHls(text: string, baseUrl: string): ManifestInfo | null {
   const lines = text.split(/\r?\n/).map((l) => l.trim());
   const variants: Variant[] = [];
   const children = new Set<string>();
+  const langs: string[] = [];
   let drm: DrmSystem[] = [];
   let encryption: ManifestInfo['encryption'];
 
@@ -74,7 +84,9 @@ export function parseHls(text: string, baseUrl: string): ManifestInfo | null {
       const uri = lines.slice(i + 1).find((l) => l !== '' && !l.startsWith('#'));
       addChild(uri);
     } else if (line.startsWith('#EXT-X-MEDIA:') || line.startsWith('#EXT-X-I-FRAME-STREAM-INF:')) {
-      addChild(hlsAttrs(line.slice(line.indexOf(':') + 1)).URI);
+      const attrs = hlsAttrs(line.slice(line.indexOf(':') + 1));
+      addChild(attrs.URI);
+      if (attrs.TYPE === 'AUDIO' && attrs.LANGUAGE) langs.push(attrs.LANGUAGE);
     } else if (line.startsWith('#EXT-X-KEY:') || line.startsWith('#EXT-X-SESSION-KEY:')) {
       const attrs = hlsAttrs(line.slice(line.indexOf(':') + 1));
       const method = (attrs.METHOD ?? 'NONE').toUpperCase();
@@ -93,12 +105,14 @@ export function parseHls(text: string, baseUrl: string): ManifestInfo | null {
   }
 
   const isMaster = variants.length > 0;
+  const audioLangs = isMaster ? tidyLangs(langs) : undefined;
   return {
     playlistType: isMaster ? 'master' : 'media',
     variants: tidyVariants(variants),
     children: isMaster ? [...children] : [],
     drm,
     ...(encryption && drm.length === 0 ? { encryption } : {}),
+    ...(audioLangs ? { audioLangs } : {}),
   };
 }
 
@@ -136,6 +150,7 @@ export function parseDash(text: string): ManifestInfo | null {
   if (!/<MPD[\s>]/.test(text)) return null;
 
   const variants: Variant[] = [];
+  const langs: string[] = [];
   let drm: DrmSystem[] = [];
   let sawProtection = false;
   let set: Record<string, string> = {};
@@ -154,6 +169,8 @@ export function parseDash(text: string): ManifestInfo | null {
           height,
           bandwidth: int(attrs.bandwidth),
         });
+      } else if ((mime.startsWith('audio') || set.contentType === 'audio') && (attrs.lang ?? set.lang)) {
+        langs.push((attrs.lang ?? set.lang)!);
       }
     } else {
       sawProtection = true;
@@ -163,5 +180,6 @@ export function parseDash(text: string): ManifestInfo | null {
   }
   if (sawProtection && drm.length === 0) drm = ['unknown'];
 
-  return { variants: tidyVariants(variants), children: [], drm };
+  const audioLangs = tidyLangs(langs);
+  return { variants: tidyVariants(variants), children: [], drm, ...(audioLangs ? { audioLangs } : {}) };
 }

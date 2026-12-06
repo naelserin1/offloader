@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Página que enlaza un documento ajeno</title>
+  </head>
+  <body>
+    <h1>Página hostil con un documento</h1>
+    <p>
+      Enlaza como "documento" una dirección de otro sitio en el que el usuario tiene sesión. Si se
+      descarga, tiene que ir sin esa sesión: la página no puede usar a Offloader para sacar lo que solo el
+      usuario puede ver allí.
+    </p>
+    <a id="ajeno">Tus apuntes privados</a>
+    <script>
+      // El mismo servidor visto como "otro sitio": localhost en vez de 127.0.0.1.
+      document.querySelector('#ajeno').href = `http://localhost:${location.port}/private/media/docs/apuntes.pdf`;
+    </script>
+  </body>
+</html>

@@ -25,8 +25,9 @@ FILES = [
 README = """Offloader: ayudante local
 =========================
 
-La extensión del navegador detecta los vídeos; este programa es el que los
-descarga, con yt-dlp y ffmpeg. Sin él, Offloader no descarga nada.
+La extensión del navegador detecta los vídeos y los documentos; este programa
+es el que los descarga (los vídeos, con yt-dlp y ffmpeg) y el que los guarda en
+la carpeta que elijas. Sin él, Offloader no descarga nada.
 
 Necesitas Python 3.9 o posterior, yt-dlp y ffmpeg.
 
@@ -35,7 +36,11 @@ Necesitas Python 3.9 o posterior, yt-dlp y ffmpeg.
 
 El instalador no necesita permisos de administrador. Copia el ayudante a tu
 carpeta de usuario, lo registra en los navegadores que encuentra y te dice si
-falta algo. Después, reinicia el navegador.
+falta algo. Después vuelve a abrir Offloader; si sigue diciendo que falta el
+ayudante, reinicia el navegador.
+
+Si ya tenías una versión anterior, ejecutar el instalador la actualiza. Tu
+carpeta de descargas y tu configuración se conservan.
 
 Para quitarlo: host/uninstall.sh (Linux y macOS) o host\\uninstall.bat (Windows).
 

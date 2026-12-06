@@ -1,8 +1,27 @@
 /** Tipos compartidos entre content script, background y popup. */
 
 export type StreamKind = 'hls' | 'dash' | 'direct';
-/** `embed`: iframe de un reproductor de terceros. `page`: la propia página, que yt-dlp sabe leer. */
-export type CandidateKind = StreamKind | 'embed' | 'page';
+/**
+ * `embed`: iframe de un reproductor de terceros. `page`: la propia página, que yt-dlp sabe leer.
+ * `doc`: una presentación o un documento (PDF, PowerPoint…), que se guarda tal cual.
+ */
+export type CandidateKind = StreamKind | 'embed' | 'page' | 'doc';
+
+/** Formatos de documento que se pueden guardar. Ninguno ejecuta nada al abrirse (sin macros). */
+export type DocFormat =
+  | 'pdf'
+  | 'ppt'
+  | 'pptx'
+  | 'pps'
+  | 'ppsx'
+  | 'odp'
+  | 'key'
+  | 'doc'
+  | 'docx'
+  | 'odt'
+  | 'xls'
+  | 'xlsx'
+  | 'ods';
 
 export type DrmSystem = 'widevine' | 'playready' | 'fairplay' | 'clearkey' | 'unknown';
 
@@ -23,6 +42,8 @@ export interface ManifestInfo {
   drm: DrmSystem[];
   /** Cifrado estándar sin DRM. `yt-dlp`/`ffmpeg` lo manejan. */
   encryption?: 'aes-128' | 'sample-aes';
+  /** Idiomas de las pistas de audio ("es", "en"), cuando el manifiesto trae más de una. */
+  audioLangs?: string[];
 }
 
 /** Cabeceras de la petición original que hacen falta para repetirla. Nunca cookies. */
@@ -45,6 +66,12 @@ export interface Candidate {
   headers?: RequestHeaders;
   /** Solo `embed` y `page`: identificador del reproductor o de la plataforma (vimeo, youtube…). */
   provider?: string;
+  /** Solo `doc`: qué tipo de archivo es. */
+  format?: DocFormat;
+  /** Solo `doc`: cómo lo llama el sitio (nombre del archivo o texto del enlace). Lo escribe la página. */
+  label?: string;
+  /** Solo `doc`: varios candidatos con el mismo grupo son el mismo documento en distintos formatos. */
+  group?: string;
   /** Presente cuando el manifiesto se pudo leer. */
   manifest?: ManifestInfo;
   /** Por qué no se pudo leer el manifiesto (p. ej. "HTTP 403"). */
@@ -136,6 +163,8 @@ export type ContentMessage =
       videos: string[];
       /** `src` de iframes que son reproductores conocidos. */
       embeds: string[];
+      /** Enlaces y visores de documentos que hay en el frame. */
+      docs?: DocLink[];
     }
   | { type: 'drm'; systems: DrmSystem[] }
   /**
@@ -146,6 +175,13 @@ export type ContentMessage =
   | { type: 'gesture'; src?: string; eme?: boolean }
   /** Cancelar, desde el aviso de la página, una descarga lanzada con el gesto. */
   | { type: 'gesture-cancel'; jobId: string };
+
+/** Un documento que un frame declara: un enlace, o lo que enseña un visor incrustado. */
+export interface DocLink {
+  url: string;
+  /** Texto del enlace o nombre de archivo que propone la página. */
+  label?: string;
+}
 
 /** Lo que enseña el aviso de la página. */
 export interface ToastState {
@@ -172,9 +208,10 @@ export type VideoContainer = 'mp4' | 'mkv';
 /** Sistema en el que corre el navegador (o el ayudante): de él dependen rutas e instrucciones. */
 export type Os = 'linux' | 'mac' | 'win' | 'other';
 /** Lo que un ayudante puede anunciar que sabe hacer además de bajar vídeo. */
-export type HelperFeature = 'audio' | 'container' | 'subtitles';
+export type HelperFeature = 'audio' | 'container' | 'subtitles' | 'folder' | 'documents' | 'audiolang' | 'queue';
 
-export type JobStatus = 'starting' | 'downloading' | 'processing' | 'done' | 'error' | 'cancelled';
+/** `queued`: aceptada por el ayudante, esperando a que acabe otra. */
+export type JobStatus = 'starting' | 'queued' | 'downloading' | 'processing' | 'done' | 'error' | 'cancelled';
 
 /** Una descarga, en curso o terminada. Nunca guarda cookies ni cabeceras. */
 export interface DownloadJob {
@@ -202,6 +239,17 @@ export interface DownloadJob {
   candidateId?: string;
   /** Solo se guarda el audio. */
   mode?: 'audio';
+  /** Es un documento de este tipo, no un vídeo. */
+  format?: DocFormat;
+}
+
+/** Dónde guarda el ayudante lo que se descarga. */
+export interface FolderState {
+  outDir: string;
+  /** Carpetas usadas antes, de la más reciente a la más antigua. */
+  recentDirs: string[];
+  /** Bytes libres en el disco de esa carpeta, o `null` si no se sabe. */
+  freeBytes: number | null;
 }
 
 /** Lo que responde el ayudante local a un `ping`. */
@@ -223,6 +271,12 @@ export interface HelperStatus {
   /** Las cookies de una descarga se guardan en memoria, no en disco. */
   cookiesInMemory?: boolean;
   outDir?: string;
+  /** Carpetas de destino usadas antes. Desde la 0.3. */
+  recentDirs?: string[];
+  /** Bytes libres en el disco de la carpeta de destino. Desde la 0.3. */
+  freeBytes?: number | null;
+  /** Puede abrir el diálogo de carpetas del sistema. Si no, la ruta se escribe. */
+  picker?: boolean;
   /** Responde, pero algo le impide descargar y sabe explicarlo (yt-dlp instalado donde no puede usarlo). */
   problem?: string;
   /** Por qué no está disponible. */
@@ -256,11 +310,22 @@ export type HostRequest =
       container?: VideoContainer;
       /** Idiomas de los subtítulos a incrustar. */
       subtitles?: string[];
+      /** Idiomas preferidos para la pista de audio, por orden. */
+      audioLangs?: string[];
+      /** No es un vídeo: es un documento de este tipo, y se guarda tal cual. */
+      document?: { format: DocFormat };
+      /** Si ya hay tres en marcha, que espere su turno en vez de rechazarse. */
+      queue?: boolean;
       headers: { referer?: string; origin?: string; userAgent?: string };
       cookies: HostCookie[];
     }
   | { type: 'cancel'; id: string }
-  | { type: 'reveal'; path: string };
+  /** Enseñar un archivo descargado, o una de las carpetas de destino. */
+  | { type: 'reveal'; path: string }
+  /** Pasar a guardar en esta carpeta. Responde con un evento `folder`. */
+  | { type: 'set-folder'; id: string; path: string }
+  /** Abrir el diálogo de carpetas del sistema. Responde con `folder` cuando el usuario elige o cancela. */
+  | { type: 'pick-folder'; id: string };
 
 /** Mensajes ayudante → extensión. */
 export type HostEvent =
@@ -276,13 +341,16 @@ export type HostEvent =
       cookiesInMemory?: boolean;
       jsRuntime?: string | null;
       outDir: string;
+      recentDirs?: string[];
+      freeBytes?: number | null;
+      picker?: boolean;
       /** Algo que impide descargar y que el ayudante sabe explicar. */
       problem?: string;
     }
   | {
       type: 'progress';
       id: string;
-      stage: 'downloading' | 'processing';
+      stage: 'queued' | 'downloading' | 'processing';
       percent?: number | null;
       speed?: number | null;
       eta?: number | null;
@@ -290,7 +358,21 @@ export type HostEvent =
     }
   | { type: 'done'; id: string; path: string; size: number }
   | { type: 'cancelled'; id: string }
-  | { type: 'error'; id?: string; message: string };
+  | { type: 'error'; id?: string; message: string }
+  /** Respuesta a `set-folder` y `pick-folder`: cómo queda la carpeta de destino. */
+  | {
+      type: 'folder';
+      id: string;
+      ok: boolean;
+      /** El usuario cerró el diálogo sin elegir. */
+      cancelled?: boolean;
+      error?: string;
+      outDir: string;
+      recentDirs?: string[];
+      freeBytes?: number | null;
+    }
+  /** El diálogo de carpetas sigue abierto. Solo sirve para que el background no se duerma. */
+  | { type: 'waiting'; id: string };
 
 /** Peticiones del popup al background. */
 export type PopupRequest =
@@ -303,9 +385,13 @@ export type PopupRequest =
       maxHeight?: number;
       /** Sin decirlo, vídeo. */
       mode?: DownloadMode;
+      /** Idioma de la pista de audio, de los que ofrece el vídeo. Sin decirlo, el de las opciones. */
+      audioLang?: string;
       /** Usar las cookies del usuario. Si no se dice, decide el tipo de candidato. */
       useSession?: boolean;
     }
+  /** Varios documentos de una vez. Los nombres salen de cada documento; van a la cola del ayudante. */
+  | { type: 'download-docs'; tabId: number; candidateIds: string[] }
   /**
    * Probar con la dirección de la pestaña, sin candidato: la URL la pone el
    * background. Sin calidad ni modo, valen los de las opciones.
@@ -313,8 +399,24 @@ export type PopupRequest =
   | { type: 'download-page'; tabId: number; name: string; maxHeight?: number; mode?: DownloadMode; useSession?: boolean }
   | { type: 'cancel'; jobId: string }
   | { type: 'reveal'; jobId: string }
-  | { type: 'clear-finished' };
+  | { type: 'clear-finished' }
+  /** Elegir la carpeta de destino con el diálogo del sistema (lo abre el ayudante). */
+  | { type: 'pick-folder' }
+  /** Pasar a guardar en esta carpeta: una ruta escrita o una de las anteriores. */
+  | { type: 'set-folder'; path: string }
+  /** Abrir la carpeta de destino (o una de las anteriores) en el gestor de archivos. */
+  | { type: 'open-folder'; path?: string };
 
 export type PopupResponse =
-  | { ok: true; helper?: HelperStatus; jobId?: string }
+  | {
+      ok: true;
+      helper?: HelperStatus;
+      jobId?: string;
+      /** Cuántas descargas se aceptaron (`download-docs`). */
+      started?: number;
+      /** Cómo queda la carpeta de destino (`pick-folder`, `set-folder`). */
+      folder?: FolderState;
+      /** El usuario cerró el diálogo de carpetas sin elegir. */
+      cancelled?: boolean;
+    }
   | { ok: false; error: string };

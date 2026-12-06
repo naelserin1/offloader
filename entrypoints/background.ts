@@ -2,6 +2,7 @@ import { browser } from 'wxt/browser';
 import { defineBackground } from 'wxt/utils/define-background';
 import { candidateId, classify, extensionOf, sizeFromHeaders } from '@/lib/detect/classify';
 import { deepScan } from '@/lib/detect/deepscan';
+import { classifyDoc, docSpecs, docTitle, filenameFromDisposition } from '@/lib/detect/docs';
 import { matchEmbed } from '@/lib/detect/embeds';
 import { firstVariantUrl, mergeChildInfo, parseDash, parseHls } from '@/lib/detect/manifest';
 import {
@@ -11,11 +12,13 @@ import {
   applyInspectError,
   applyManifest,
   candidateDrm,
-  emptyTab,
+  docCandidate,
   pendingInspection,
+  resetTab,
   samePage,
   setFrame,
   visibleCandidates,
+  visibleDocs,
   withPageCandidate,
 } from '@/lib/detect/state';
 import { forgetAllTabs, forgetTab, readTab, updateTab } from '@/lib/detect/store';
@@ -26,7 +29,7 @@ import { readJobs, updateJobs } from '@/lib/download/jobs-store';
 import { NativeLink } from '@/lib/download/native';
 import { pickQuick } from '@/lib/download/router';
 import { cleanName, proposeName } from '@/lib/filename';
-import { hostOptions } from '@/lib/download/options';
+import { OUTDATED_HINT, documentOptions, hostOptions, supports } from '@/lib/download/options';
 import { defaultSession } from '@/lib/download/session';
 import { cryptoHint, helperMissingHint, osFromPlatform } from '@/lib/hints';
 import { inspectPolicy } from '@/lib/security/origin';
@@ -35,9 +38,12 @@ import type {
   BackgroundMessage,
   Candidate,
   ContentMessage,
+  DocFormat,
+  DocLink,
   DownloadJob,
   DownloadMode,
   DrmSystem,
+  FolderState,
   FrameReport,
   Os,
   PopupRequest,
@@ -75,6 +81,13 @@ const MAX_SENT_HEADERS = 400;
 const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 const INSPECT_TIMEOUT_MS = 8000;
 const MAX_URLS_PER_SCAN = 20;
+/** Documentos que un frame puede declarar de una vez, y de una pestaña que se bajan de golpe. */
+const MAX_DOCS_PER_SCAN = 60;
+const MAX_DOCS_AT_ONCE = 40;
+const MAX_URL_LENGTH = 2048;
+/** El diálogo de carpetas lo cierra el ayudante a los diez minutos; se espera un poco más. */
+const PICK_TIMEOUT_MS = 11 * 60 * 1000;
+const SET_FOLDER_TIMEOUT_MS = 20 * 1000;
 const MAX_TALLY_GROUPS = 200;
 const TALLY_FLUSH_MS = 1500;
 /** Color del contador del icono: el de la marca (ver popup/style.css). */
@@ -84,9 +97,13 @@ const POPUP_REQUESTS: ReadonlySet<string> = new Set<PopupRequest['type']>([
   'helper-status',
   'download',
   'download-page',
+  'download-docs',
   'cancel',
   'reveal',
   'clear-finished',
+  'pick-folder',
+  'set-folder',
+  'open-folder',
 ]);
 const DRM_SYSTEMS: readonly DrmSystem[] = ['widevine', 'playready', 'fairplay', 'clearkey', 'unknown'];
 
@@ -107,7 +124,7 @@ export default defineBackground(() => {
   let enabled = true;
 
   async function refreshBadge(tabId: number, state: TabState): Promise<void> {
-    const count = enabled ? visibleCandidates(state).length : 0;
+    const count = enabled ? visibleCandidates(state).length + visibleDocs(state).length : 0;
     try {
       await browser.action.setBadgeBackgroundColor({ tabId, color: BADGE_COLOR });
       await browser.action.setBadgeText({ tabId, text: count > 0 ? String(count) : '' });
@@ -298,8 +315,23 @@ export default defineBackground(() => {
     tally(details.tabId, details.type, details.url, contentType);
     const size = sizeFromHeaders(header('content-length'), header('content-range'));
     const kind = classify({ url: details.url, contentType, size });
-    if (!kind) return;
     const requester = requesterOrigin(details);
+    if (!kind) {
+      // No es vídeo: puede ser una presentación o un documento (abierto en la pestaña,
+      // en un visor incrustado, o descargado al pulsar un enlace).
+      const disposition = header('content-disposition');
+      const format = classifyDoc({ url: details.url, contentType, disposition });
+      if (!format) return;
+      const doc = docCandidate(
+        { url: details.url, format, label: filenameFromDisposition(disposition) },
+        details.frameId,
+        'network',
+        Date.now(),
+        { contentType, size, headers: sent ?? (requester ? { origin: requester } : undefined) },
+      );
+      void record(details.tabId, (s) => addCandidate(s, doc));
+      return;
+    }
 
     const candidate: Candidate = {
       id: candidateId(kind, details.url),
@@ -383,7 +415,7 @@ export default defineBackground(() => {
         const state = await updateTab(tabId, (s) => {
           if (samePage(s.pageUrl, url)) return s;
           reset = true;
-          return withPageCandidate(emptyTab(url), Date.now());
+          return resetTab(s, url, Date.now());
         });
         if (!reset) return;
         dropTally(tabId);
@@ -466,6 +498,10 @@ export default defineBackground(() => {
     /** Lanzada con Alt + doble clic: su progreso se enseña en la página. */
     viaGesture?: boolean;
     candidateId?: string;
+    /** Idioma del audio elegido para este vídeo. */
+    audioLang?: unknown;
+    /** No es un vídeo: es un documento de este tipo. */
+    document?: DocFormat;
   }
 
   async function launch(job: Launch): Promise<PopupResponse> {
@@ -478,13 +514,19 @@ export default defineBackground(() => {
       link.releaseWhenIdle(hasActiveJobs);
       return refuse(cryptoHint(helper.platform ?? (await platformOs)));
     }
-    // Formato de audio, contenedor y subtítulos salen de los ajustes; solo se pide
-    // lo que este ayudante dice que sabe hacer.
-    const resolved = hostOptions(
-      { mode: job.mode, ...(typeof job.maxHeight === 'number' ? { maxHeight: job.maxHeight } : {}) },
-      await readSettings(),
-      helper,
-    );
+    // Formato de audio, contenedor, subtítulos e idioma salen de los ajustes; solo se
+    // pide lo que este ayudante dice que sabe hacer.
+    const resolved = job.document
+      ? documentOptions(job.document, helper)
+      : hostOptions(
+          {
+            mode: job.mode,
+            ...(typeof job.maxHeight === 'number' ? { maxHeight: job.maxHeight } : {}),
+            ...(typeof job.audioLang === 'string' ? { audioLang: job.audioLang } : {}),
+          },
+          await readSettings(),
+          helper,
+        );
     if (!resolved.ok) {
       link.releaseWhenIdle(hasActiveJobs);
       return refuse(resolved.error);
@@ -496,7 +538,7 @@ export default defineBackground(() => {
       ? await collectCookies(job.url, tab?.url, (tab as { cookieStoreId?: string } | null)?.cookieStoreId)
       : [];
 
-    const name = cleanName(typeof job.name === 'string' ? job.name : '') || 'video';
+    const name = cleanName(typeof job.name === 'string' ? job.name : '') || (job.document ? 'documento' : 'video');
     const entry: DownloadJob = {
       id: crypto.randomUUID(),
       tabId: job.tabId,
@@ -506,7 +548,8 @@ export default defineBackground(() => {
       startedAt: Date.now(),
       ...(job.viaGesture ? { viaGesture: true } : {}),
       ...(job.candidateId ? { candidateId: job.candidateId } : {}),
-      ...(job.mode === 'audio' ? { mode: 'audio' as const } : {}),
+      ...(job.mode === 'audio' && !job.document ? { mode: 'audio' as const } : {}),
+      ...(job.document ? { format: job.document } : {}),
     };
     await updateJobs((jobs) => addJob(jobs, entry));
     if (entry.viaGesture) notify(entry.tabId, toastForJob(entry));
@@ -529,6 +572,9 @@ export default defineBackground(() => {
     const state = await readTab(request.tabId);
     const candidate = state.candidates.find((c) => c.id === request.candidateId);
     if (!candidate) return refuse('Ese vídeo ya no está en la lista. Recarga la página y vuelve a intentarlo.');
+    if (candidate.kind === 'doc') {
+      return launchDoc(request.tabId, state, candidate, typeof request.name === 'string' ? request.name : '');
+    }
     if (candidateDrm(candidate).length > 0) {
       return refuse('Ese vídeo está protegido con DRM y no se puede descargar.');
     }
@@ -538,6 +584,7 @@ export default defineBackground(() => {
       kind: candidate.kind,
       name: request.name,
       maxHeight: request.maxHeight,
+      audioLang: request.audioLang,
       mode: request.mode === 'audio' ? 'audio' : 'video',
       withSession: typeof request.useSession === 'boolean' ? request.useSession : defaultSession(candidate),
       // La página no se manda a sí misma como procedencia; un iframe sí lleva la página que lo incrusta.
@@ -545,6 +592,85 @@ export default defineBackground(() => {
       origin: candidate.headers?.origin,
       encrypted: candidate.manifest?.encryption === 'aes-128',
     });
+  }
+
+  /**
+   * Guarda una presentación o un documento. Se baja tal cual, con la sesión del
+   * usuario acotada por sitio como en cualquier descarga. `fallback` es el nombre
+   * de la página, para cuando el documento no dice cómo se llama.
+   */
+  function launchDoc(tabId: number, state: TabState, candidate: Candidate, fallback: string): Promise<PopupResponse> {
+    if (!candidate.format) return Promise.resolve(refuse('No se sabe qué tipo de documento es.'));
+    // Una dirección que la página solo declara no puede llevar al ayudante a la red local.
+    if (candidate.source === 'dom' && inspectPolicy(candidate.url, state.pageUrl) === 'never') {
+      return Promise.resolve(refuse('Ese documento está en tu red local y esta página no: no se descarga.'));
+    }
+    return launch({
+      tabId,
+      url: candidate.url,
+      kind: 'doc',
+      name: docTitle(candidate, cleanName(fallback)),
+      maxHeight: undefined,
+      mode: 'video',
+      withSession: true,
+      referer: candidate.headers?.referer ?? (state.pageUrl || undefined),
+      origin: undefined,
+      encrypted: false,
+      candidateId: candidate.id,
+      document: candidate.format,
+    });
+  }
+
+  /** Varios documentos de una vez. El ayudante los pone en cola y baja tres a la vez. */
+  async function startDocs(request: Extract<PopupRequest, { type: 'download-docs' }>): Promise<PopupResponse> {
+    const ids = Array.isArray(request.candidateIds)
+      ? request.candidateIds.filter((id): id is string => typeof id === 'string').slice(0, MAX_DOCS_AT_ONCE)
+      : [];
+    if (typeof request.tabId !== 'number' || ids.length === 0) return refuse('Petición de descarga incompleta.');
+    const state = await readTab(request.tabId);
+    const wanted = new Set(ids);
+    const docs = state.candidates.filter((c) => c.kind === 'doc' && wanted.has(c.id));
+    if (docs.length === 0) return refuse('Esos documentos ya no están en la lista. Recarga la página y vuelve a intentarlo.');
+    const helper = await link.status();
+    if (helper.available && docs.length > 3 && !supports(helper, 'queue')) {
+      link.releaseWhenIdle(hasActiveJobs);
+      return refuse(`Tu ayudante local solo baja tres cosas a la vez. ${OUTDATED_HINT}`);
+    }
+    const fallback = await nameForTab(request.tabId);
+    let started = 0;
+    let failure: string | undefined;
+    for (const doc of docs) {
+      const response = await launchDoc(request.tabId, state, doc, fallback);
+      if (response.ok) started++;
+      else failure ??= response.error;
+    }
+    if (started === 0) return refuse(failure ?? 'No se pudo descargar ningún documento.');
+    return { ok: true, started };
+  }
+
+  // --- Carpeta de destino -------------------------------------------------------
+
+  /** Cambia la carpeta de destino: con el diálogo del sistema (sin `path`) o a una ruta dada. */
+  async function changeFolder(path: string | undefined): Promise<PopupResponse> {
+    const helper = await link.status();
+    if (!helper.available) {
+      link.releaseWhenIdle(hasActiveJobs);
+      return refuse(`Falta el ayudante local (${helper.error ?? 'no responde'}). ${helperMissingHint(await platformOs)}`);
+    }
+    if (!supports(helper, 'folder')) {
+      link.releaseWhenIdle(hasActiveJobs);
+      return refuse(`No se puede cambiar la carpeta desde aquí. ${OUTDATED_HINT}`);
+    }
+    const reply = await link.askFolder(path, path === undefined ? PICK_TIMEOUT_MS : SET_FOLDER_TIMEOUT_MS);
+    link.releaseWhenIdle(hasActiveJobs);
+    if (reply.type === 'lost') return refuse(`El ayudante local no contestó (${reply.reason}).`);
+    if (!reply.ok && !reply.cancelled) return refuse(reply.error ?? 'No se pudo cambiar la carpeta.');
+    const folder: FolderState = {
+      outDir: reply.outDir,
+      recentDirs: Array.isArray(reply.recentDirs) ? reply.recentDirs.filter((d) => typeof d === 'string') : [],
+      freeBytes: typeof reply.freeBytes === 'number' ? reply.freeBytes : null,
+    };
+    return { ok: true, folder, ...(reply.cancelled ? { cancelled: true } : {}) };
   }
 
   /**
@@ -643,6 +769,25 @@ export default defineBackground(() => {
         return startDownload(request);
       case 'download-page':
         return startPageDownload(request);
+      case 'download-docs':
+        return startDocs(request);
+      case 'pick-folder':
+        return changeFolder(undefined);
+      case 'set-folder':
+        if (typeof request.path !== 'string' || request.path.trim() === '') return refuse('Escribe la ruta de la carpeta.');
+        return changeFolder(request.path.trim().slice(0, 1024));
+      case 'open-folder': {
+        // El ayudante solo abre su carpeta de destino o una de las anteriores; cualquier otra ruta la ignora.
+        const helper = await link.status();
+        const path = typeof request.path === 'string' && request.path ? request.path : helper.outDir;
+        if (!helper.available || !path) {
+          link.releaseWhenIdle(hasActiveJobs);
+          return refuse('El ayudante local no responde.');
+        }
+        link.post({ type: 'reveal', path });
+        link.releaseWhenIdle(hasActiveJobs);
+        return { ok: true };
+      }
       case 'cancel': {
         const job = (await readJobs()).find((j) => j.id === request.jobId);
         if (job && isActive(job)) link.post({ type: 'cancel', id: job.id });
@@ -669,6 +814,18 @@ export default defineBackground(() => {
       : [];
   const count = (value: unknown): number =>
     typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+  /** Los documentos que declara un frame: solo direcciones http(s) y, si viene, un texto corto. */
+  const docLinks = (value: unknown): DocLink[] => {
+    if (!Array.isArray(value)) return [];
+    const links: DocLink[] = [];
+    for (const item of value.slice(0, MAX_DOCS_PER_SCAN)) {
+      const url = (item as { url?: unknown } | null)?.url;
+      const label = (item as { label?: unknown } | null)?.label;
+      if (typeof url !== 'string' || url.length > MAX_URL_LENGTH || !/^https?:\/\//i.test(url)) continue;
+      links.push({ url, ...(typeof label === 'string' && label ? { label: label.slice(0, 200) } : {}) });
+    }
+    return links;
+  };
 
   browser.runtime.onMessage.addListener((raw: unknown, sender, sendResponse) => {
     // Solo mensajes de la propia extensión (sus páginas y sus content scripts).
@@ -713,6 +870,10 @@ export default defineBackground(() => {
       for (const url of httpUrls(message.videos)) {
         const kind = classify({ url }) ?? 'direct';
         dom.push({ id: candidateId(kind, url), kind, url, frameId, source: 'dom', headers, detectedAt: now });
+      }
+      // De cada enlace solo se usa la dirección: qué documento es lo decide `docSpecs`, no la página.
+      for (const link of docLinks(message.docs)) {
+        for (const spec of docSpecs(link)) dom.push(docCandidate(spec, frameId, 'dom', now, { headers }));
       }
       void record(tabId, (s) =>
         setFrame(

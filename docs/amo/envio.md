@@ -73,13 +73,13 @@ Offloader
 Español:
 
 ```
-Descarga el vídeo que estás viendo, o solo su audio, para tenerlo sin conexión. Alt + doble clic y listo. Necesita un ayudante local con yt-dlp (Linux, macOS, Windows). No salta DRM ni envía nada a ningún servidor.
+Descarga el vídeo que estás viendo, o solo su audio, y las presentaciones y documentos de la página, a la carpeta que elijas. Necesita un ayudante local con yt-dlp (Linux, macOS, Windows). No salta DRM ni envía nada a ningún servidor.
 ```
 
 Inglés:
 
 ```
-Download the video you are watching, or just its audio, to keep it offline. Alt + double-click and done. Requires a local helper with yt-dlp (Linux, macOS, Windows). Does not bypass DRM and sends nothing to any server.
+Download the video you are watching, or just its audio, and the page's presentations and documents, to the folder you choose. Requires a local helper with yt-dlp (Linux, macOS, Windows). Does not bypass DRM and sends nothing to any server.
 ```
 
 **Description**
@@ -87,12 +87,14 @@ Download the video you are watching, or just its audio, to keep it offline. Alt 
 Español:
 
 ```
-Offloader guarda el vídeo que estás viendo para que puedas verlo sin conexión: la clase de un curso, una grabación, un vídeo público. Es una herramienta de uso personal, para contenido al que ya tienes acceso.
+Offloader guarda el vídeo que estás viendo, y las presentaciones y documentos de la página, para que los tengas sin conexión: la clase de un curso con sus diapositivas, una grabación, una película, un vídeo público. Es una herramienta de uso personal, para contenido al que ya tienes acceso.
 
 CÓMO SE USA
 • Alt + doble clic sobre el vídeo: lo descarga con lo que tengas elegido en las opciones. Un aviso en la esquina muestra el progreso.
-• El icono de Offloader abre la lista de vídeos detectados en la pestaña. En cada uno eliges la calidad o solo el audio, y ves las descargas en curso y un panel de seguridad.
-• En las opciones fijas lo que se baja por defecto: vídeo o solo audio, calidad máxima, formato (MP4 o MKV; MP3, M4A u Opus), subtítulos incrustados y el atajo.
+• El icono de Offloader abre la lista de vídeos detectados en la pestaña. En cada uno eliges la calidad, solo el audio o el idioma del audio, y ves las descargas en curso y un panel de seguridad.
+• La pestaña Documentos lista las presentaciones y documentos de la página. Se bajan uno a uno o todos de una vez.
+• Tú eliges la carpeta: «Cambiar» abre el diálogo de carpetas de tu sistema, y las últimas que usaste quedan a un clic.
+• En las opciones fijas lo que se baja por defecto: vídeo o solo audio, calidad máxima, formato (MP4 o MKV; MP3, M4A u Opus), subtítulos incrustados, idioma del audio y el atajo.
 • Un interruptor la apaga del todo: apagada no observa ninguna página ni guarda nada.
 
 NECESITA UN AYUDANTE LOCAL (LINUX, MACOS Y WINDOWS)
@@ -103,14 +105,16 @@ QUÉ DESCARGA
 • Archivos de vídeo directos.
 • Reproductores incrustados y páginas de plataformas que yt-dlp sabe leer.
 • Solo el audio de cualquiera de ellos.
+• Presentaciones y documentos: PDF, PowerPoint, Keynote, OpenDocument, Word y Excel, enlazados o en un visor, y los de Google Slides, Docs y Sheets.
+• Muchas descargas seguidas: bajan tres a la vez y el resto espera en cola.
 
 QUÉ NO HACE
-• No salta protecciones DRM. El vídeo protegido con Widevine, PlayReady o FairPlay se detecta y se avisa; no se descarga.
+• No salta protecciones DRM. El vídeo protegido con Widevine, PlayReady o FairPlay se detecta y se avisa; no se descarga. Las películas y series de las plataformas de suscripción van protegidas así.
 • No envía nada a ningún servidor: no hay cuentas, telemetría ni publicidad.
 • No funciona en ventanas privadas ni en Firefox para Android.
 
 QUÉ DATOS MANEJA
-Solo cuando pides una descarga, la extensión le pasa al ayudante de tu equipo la dirección del vídeo y de la página, tres cabeceras de la petición, las cookies del sitio que hacen falta para bajarlo y lo que has elegido (calidad, formato, subtítulos). Esos datos no salen de tu equipo y las cookies se borran al terminar. Por eso Firefox indica al instalarla que maneja "actividad de navegación" y "contenido de sitios web".
+Solo cuando pides una descarga, la extensión le pasa al ayudante de tu equipo la dirección del vídeo o del documento y la de la página, tres cabeceras de la petición, las cookies del sitio que hacen falta para bajarlo, el nombre para el archivo y lo que has elegido (calidad, formato, idiomas). Al cambiar de carpeta le pasa la ruta que elijas. Esos datos no salen de tu equipo y las cookies se borran al terminar. Por eso Firefox indica al instalarla que maneja "actividad de navegación" y "contenido de sitios web".
 
 PERMISOS
 • Acceder a los datos de todos los sitios: para reconocer el vídeo en la página que estés viendo, sea cual sea.
@@ -122,12 +126,14 @@ Respeta las condiciones de los sitios que usas y los derechos de autor del conte
 Inglés:
 
 ```
-Offloader saves the video you are watching so you can view it offline: a course lesson, a recording, a public video. It is a personal-use tool for content you already have access to. The interface is in Spanish.
+Offloader saves the video you are watching, and the page's presentations and documents, so you can use them offline: a course lesson with its slides, a recording, a film, a public video. It is a personal-use tool for content you already have access to. The interface is in Spanish.
 
 HOW TO USE IT
 • Alt + double-click the video: it downloads with what you chose in the options. A notice in the corner shows the progress.
-• The Offloader button opens the list of videos detected in the tab. For each one you pick the quality or audio only, and you see the downloads in progress and a security panel.
-• The options set the defaults: video or audio only, maximum quality, format (MP4 or MKV; MP3, M4A or Opus), embedded subtitles and the shortcut.
+• The Offloader button opens the list of videos detected in the tab. For each one you pick the quality, audio only or the audio language, and you see the downloads in progress and a security panel.
+• The Documents tab lists the page's presentations and documents. Download them one by one or all at once.
+• You choose the folder: "Cambiar" opens your system's folder dialog, and the last folders you used are one click away.
+• The options set the defaults: video or audio only, maximum quality, format (MP4 or MKV; MP3, M4A or Opus), embedded subtitles, audio language and the shortcut.
 • A switch turns it off completely: when off it observes no page and stores nothing.
 
 REQUIRES A LOCAL HELPER (LINUX, MACOS AND WINDOWS)
@@ -138,14 +144,16 @@ WHAT IT DOWNLOADS
 • Direct video files.
 • Embedded players and pages of platforms that yt-dlp can read.
 • Just the audio of any of them.
+• Presentations and documents: PDF, PowerPoint, Keynote, OpenDocument, Word and Excel, linked or shown in a viewer, and Google Slides, Docs and Sheets.
+• Many downloads in a row: three run at a time and the rest wait in a queue.
 
 WHAT IT DOES NOT DO
-• It does not bypass DRM. Video protected with Widevine, PlayReady or FairPlay is detected and reported; it is not downloaded.
+• It does not bypass DRM. Video protected with Widevine, PlayReady or FairPlay is detected and reported; it is not downloaded. Films and series on subscription platforms are protected that way.
 • It sends nothing to any server: no accounts, telemetry or advertising.
 • It does not run in private windows or on Firefox for Android.
 
 WHAT DATA IT HANDLES
-Only when you ask for a download, the extension passes the helper on your computer the address of the video and of the page, three request headers, the site cookies needed to fetch it and what you chose (quality, format, subtitles). That data does not leave your computer and the cookies are deleted when the download ends. This is why Firefox says at install time that it handles "browsing activity" and "website content".
+Only when you ask for a download, the extension passes the helper on your computer the address of the video or document and of the page, three request headers, the site cookies needed to fetch it, the file name and what you chose (quality, format, languages). When you change the folder it passes the path you choose. That data does not leave your computer and the cookies are deleted when the download ends. This is why Firefox says at install time that it handles "browsing activity" and "website content".
 
 PERMISSIONS
 • Access your data for all websites: to recognise the video on whatever page you are watching.

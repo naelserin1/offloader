@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Visor de documentos de prueba</title>
+  </head>
+  <body>
+    <p id="estado">Cargando el documento…</p>
+    <script>
+      // Lo que hace un visor de PDF incrustado: pedir el documento que le dicen en su dirección.
+      const file = new URLSearchParams(location.search).get('file');
+      fetch(file)
+        .then((response) => response.arrayBuffer())
+        .then((data) => (document.querySelector('#estado').textContent = `Documento de ${data.byteLength} bytes`))
+        .catch(() => {});
+    </script>
+  </body>
+</html>

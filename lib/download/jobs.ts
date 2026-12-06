@@ -8,7 +8,7 @@ import type { DownloadJob, HostEvent, JobStatus } from '../types';
 /** Cuántas descargas se recuerdan. Las terminadas más antiguas se van primero. */
 export const MAX_JOBS = 30;
 
-const ACTIVE: readonly JobStatus[] = ['starting', 'downloading', 'processing'];
+const ACTIVE: readonly JobStatus[] = ['starting', 'queued', 'downloading', 'processing'];
 
 export const isActive = (job: DownloadJob): boolean => ACTIVE.includes(job.status);
 
@@ -33,12 +33,16 @@ const defined = <T>(value: T | null | undefined): T | undefined => value ?? unde
 
 /** Aplica lo que cuenta el ayudante sobre una descarga. */
 export function applyEvent(jobs: readonly DownloadJob[], event: HostEvent, now: number): DownloadJob[] {
-  if (event.type === 'pong' || !('id' in event) || event.id === undefined) return [...jobs];
+  // Las respuestas sobre la carpeta de destino no son de ninguna descarga.
+  if (event.type === 'pong' || event.type === 'folder' || event.type === 'waiting') return [...jobs];
+  if (!('id' in event) || event.id === undefined) return [...jobs];
   return jobs.map((job): DownloadJob => {
     // Una descarga ya cerrada no se reabre por un evento rezagado.
     if (job.id !== event.id || !isActive(job)) return job;
     switch (event.type) {
       case 'progress':
+        // Esperando turno: aún no hay nada que medir.
+        if (event.stage === 'queued') return { ...job, status: 'queued', speed: undefined, eta: undefined };
         return {
           ...job,
           status: event.stage,

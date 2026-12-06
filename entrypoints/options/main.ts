@@ -1,12 +1,14 @@
 import '../popup/style.css';
 import './style.css';
 import { browser } from 'wxt/browser';
-import { helperOutdated } from '@/lib/download/options';
+import { helperOutdated, missingFeatures, supports } from '@/lib/download/options';
+import { LOW_SPACE_BYTES, folderLabel, freeSpaceLabel } from '@/lib/format';
 import { PROJECT_URL, gestureKey, helperMissingHint, osFromPlatform } from '@/lib/hints';
 import {
   AUDIO_FORMATS,
   CONTAINERS,
   DEFAULT_SETTINGS,
+  MAX_AUDIO_LANGS,
   QUALITY_CHOICES,
   parseLanguages,
   readSettings,
@@ -23,10 +25,22 @@ const $ = <T extends HTMLElement>(selector: string): T => document.querySelector
 
 const saved = $('#saved');
 const subtitles = $<HTMLInputElement>('#subtitles');
+const audioLangs = $<HTMLInputElement>('#audio-langs');
 const gesture = $<HTMLInputElement>('#gesture');
 const facts = $('#helper');
 const folderNote = $('#folder-note');
 const outdated = $('#outdated');
+const folderPath = $('#folder-path');
+const folderFree = $('#folder-free');
+const folderPick = $<HTMLButtonElement>('#folder-pick');
+const folderOpen = $<HTMLButtonElement>('#folder-open');
+const folderForm = $<HTMLFormElement>('#folder-form');
+const folderInput = $<HTMLInputElement>('#folder-input');
+const folderUse = $<HTMLButtonElement>('#folder-use');
+const folderExample = $('#folder-example');
+const folderRecentRow = $('#folder-recent-row');
+const folderRecent = $('#folder-recent');
+const folderMessage = $('#folder-message');
 
 let settings: Settings = DEFAULT_SETTINGS;
 let os: Os = 'other';
@@ -101,13 +115,119 @@ function render(): void {
   for (const refresh of groups) refresh();
   // Mientras se escribe no se pisa lo que hay en la caja.
   if (document.activeElement !== subtitles) subtitles.value = settings.subtitles.join(', ');
+  if (document.activeElement !== audioLangs) audioLangs.value = settings.audioLangs.join(', ');
   gesture.checked = settings.gesture;
   $('#gesture-key').textContent = gestureKey(os);
 }
 
 subtitles.addEventListener('change', () => void save({ subtitles: parseLanguages(subtitles.value) }));
 subtitles.addEventListener('blur', () => (subtitles.value = settings.subtitles.join(', ')));
+audioLangs.addEventListener('change', () => void save({ audioLangs: parseLanguages(audioLangs.value, MAX_AUDIO_LANGS) }));
+audioLangs.addEventListener('blur', () => (audioLangs.value = settings.audioLangs.join(', ')));
 gesture.addEventListener('change', () => void save({ gesture: gesture.checked }));
+
+// --- Carpeta de destino ------------------------------------------------------
+//
+// La carpeta la guarda el ayudante, que es quien escribe en ella y quien abre el
+// diálogo del sistema: una extensión no puede enseñar un selector de carpetas.
+
+const FOLDER_EXAMPLE: Record<Os, string> = {
+  linux: 'Una ruta completa, por ejemplo /home/tu-usuario/Vídeos/Cursos',
+  mac: 'Una ruta completa, por ejemplo /Users/tu-usuario/Movies/Cursos',
+  win: 'Una ruta completa, por ejemplo D:\\Vídeos\\Cursos',
+  other: 'Una ruta completa',
+};
+
+/** Lo último que dijo el ayudante. */
+let helper: HelperStatus | undefined;
+let folderBusy = false;
+
+async function ask(request: PopupRequest): Promise<PopupResponse> {
+  try {
+    const response = (await browser.runtime.sendMessage(request)) as PopupResponse | undefined;
+    return response ?? { ok: false, error: 'La extensión no respondió.' };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function folderSays(text: string, state: 'ok' | 'warn' | 'info' = 'info'): void {
+  folderMessage.textContent = text;
+  folderMessage.hidden = text === '';
+  folderMessage.dataset.state = state;
+  folderMessage.classList.toggle('warn', state === 'warn');
+}
+
+function renderFolder(): void {
+  const usable = supports(helper, 'folder');
+  const folder = helper?.available ? helper.outDir : undefined;
+  folderPath.textContent = folder ?? (helper ? 'El ayudante local no está instalado' : 'Preguntando al ayudante…');
+  const free = freeSpaceLabel(helper?.freeBytes);
+  const low = typeof helper?.freeBytes === 'number' && helper.freeBytes < LOW_SPACE_BYTES;
+  folderFree.textContent = free ? (low ? `Queda poco sitio: ${free}` : `Quedan ${free}`) : '';
+  folderFree.classList.toggle('warn', low);
+
+  folderPick.hidden = !usable || helper?.picker !== true;
+  folderOpen.hidden = !usable;
+  folderForm.hidden = !usable;
+  folderPick.disabled = folderUse.disabled = folderBusy;
+  folderPick.textContent = folderBusy ? 'Eligiendo…' : 'Elegir carpeta…';
+  folderExample.textContent = FOLDER_EXAMPLE[helper?.platform ?? os];
+
+  const recent = usable ? (helper?.recentDirs ?? []) : [];
+  folderRecentRow.hidden = recent.length === 0;
+  folderRecent.replaceChildren(
+    ...recent.map((path) => {
+      const key = el('button', 'quality', folderLabel(path));
+      key.type = 'button';
+      key.title = path;
+      key.disabled = folderBusy;
+      key.addEventListener('click', () => void changeFolder(path));
+      return key;
+    }),
+  );
+
+  // Con un ayudante anterior la carpeta solo se cambia a mano, en su configuración.
+  folderNote.replaceChildren();
+  folderNote.hidden = !(helper?.available && !usable);
+  if (!folderNote.hidden) {
+    folderNote.append(
+      'Tu ayudante local es de una versión anterior y no sabe cambiar de carpeta desde aquí. Actualízalo o edita ',
+      el('code', undefined, 'outDir'),
+      ' en ',
+      el('code', undefined, CONFIG_FILE[helper?.platform ?? 'linux']),
+      '.',
+    );
+  }
+}
+
+/** Cambia la carpeta: a `path`, o con el diálogo del sistema si no se da ninguna. */
+async function changeFolder(path?: string): Promise<void> {
+  if (folderBusy) return;
+  folderBusy = true;
+  folderSays(path === undefined ? 'Elige la carpeta en la ventana que se ha abierto.' : '');
+  renderFolder();
+  const response = await ask(path === undefined ? { type: 'pick-folder' } : { type: 'set-folder', path });
+  folderBusy = false;
+  if (!response.ok) {
+    folderSays(response.error, 'warn');
+  } else {
+    if (response.folder && helper) helper = { ...helper, ...response.folder };
+    folderSays(response.cancelled ? '' : 'Carpeta cambiada. Lo que bajes a partir de ahora va ahí.', 'ok');
+    if (!response.cancelled) folderInput.value = '';
+  }
+  renderFolder();
+  if (helper) renderHelper(helper);
+}
+
+folderPick.addEventListener('click', () => void changeFolder());
+folderOpen.addEventListener('click', () => void ask({ type: 'open-folder' }));
+folderForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const path = folderInput.value.trim();
+  if (path === '') folderSays('Escribe la ruta de la carpeta.', 'warn');
+  else void changeFolder(path);
+});
 
 // --- Ayudante local ----------------------------------------------------------
 
@@ -129,7 +249,6 @@ function fact(label: string, value: string, warn = false): void {
 function renderHelper(helper: HelperStatus): void {
   facts.replaceChildren();
   outdated.hidden = true;
-  folderNote.replaceChildren();
   if (!helper.available) {
     fact('Estado', `No está instalado. ${helperMissingHint(os)}`, true);
     return;
@@ -140,18 +259,11 @@ function renderHelper(helper: HelperStatus): void {
   fact('ffmpeg', helper.ffmpeg ? 'Sí' : 'No lo encuentra', !helper.ffmpeg);
   fact('Vídeo cifrado (AES-128)', helper.crypto ? 'Puede descifrarlo' : 'No puede: falta pycryptodomex', helper.crypto === false);
   fact('Aislamiento', helper.sandbox ? 'yt-dlp y ffmpeg corren aislados' : 'Sin aislar');
-  fact('Carpeta de destino', helper.outDir ?? '');
+  fact('Presentaciones y documentos', supports(helper, 'documents') ? 'Sí' : 'No: hay que actualizarlo', !supports(helper, 'documents'));
+  fact('Configuración', CONFIG_FILE[system]);
 
-  folderNote.append(
-    'La carpeta de destino la decide el ayudante, no la extensión. Para cambiarla, edita ',
-    el('code', undefined, 'outDir'),
-    ' en ',
-    el('code', undefined, CONFIG_FILE[system]),
-    '.',
-  );
   if (helperOutdated(helper)) {
-    outdated.textContent =
-      'Tu ayudante local es de una versión anterior: solo audio, MKV y subtítulos no funcionarán hasta que lo actualices. Descarga la última versión y vuelve a ejecutar el instalador.';
+    outdated.textContent = `Tu ayudante local es de una versión anterior. Hasta que lo actualices no funcionará: ${missingFeatures(helper).join(', ')}. Descarga la última versión y vuelve a ejecutar el instalador.`;
     outdated.hidden = false;
   }
 }
@@ -181,7 +293,10 @@ async function main(): Promise<void> {
     render();
   });
   fact('Estado', 'Preguntando al ayudante…');
-  renderHelper(await askHelper());
+  renderFolder();
+  helper = await askHelper();
+  renderHelper(helper);
+  renderFolder();
 }
 
 void main();

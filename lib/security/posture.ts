@@ -1,3 +1,4 @@
+import { supports } from '../download/options';
 import { helperMissingHint } from '../hints';
 import type { HelperStatus, Os } from '../types';
 import { siteOf } from './origin';
@@ -60,7 +61,10 @@ export function securityPosture({ enabled, helper, pageUrl, os = 'linux' }: Post
       id: 'isolation',
       label: 'Aislado',
       state: 'ok',
-      detail: `yt-dlp y ffmpeg corren en un sandbox: no ven tu carpeta personal y solo pueden escribir en ${helper.outDir ?? 'la carpeta de destino'}.`,
+      // Desde la 0.3 trabajan en una carpeta aparte dentro del destino: ni siquiera ven lo que ya hay en él.
+      detail: supports(helper, 'folder')
+        ? `yt-dlp, ffmpeg y la descarga de documentos corren en un sandbox: no ven tu carpeta personal ni lo que ya tienes en ${helper.outDir ?? 'la carpeta de destino'}; solo escriben en la zona de trabajo de cada descarga.`
+        : `yt-dlp y ffmpeg corren en un sandbox: no ven tu carpeta personal y solo pueden escribir en ${helper.outDir ?? 'la carpeta de destino'}.`,
     });
   } else if (helperOs === 'linux') {
     seals.push({

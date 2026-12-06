@@ -855,9 +855,10 @@ class Folder(unittest.TestCase):
         (self.home / ".secreto").mkdir()
         (self.home / "Atajo").symlink_to(self.home / ".secreto")
         self.assertIn("oculta", self.rejected(str(self.home / "Atajo")), "cuenta la carpeta a la que se llega")
-        with as_platform("linux"):
-            (self.home / "Sistema").symlink_to("/etc")
-            self.assertIn("sistema", self.rejected(str(self.home / "Sistema")))
+        # /usr y no /etc: en macOS /etc es a su vez un enlace a /private/etc. Con las reglas del
+        # sistema en el que corre, porque el enlace se resuelve en el disco de verdad.
+        (self.home / "Sistema").symlink_to("/usr")
+        self.assertIn("sistema", self.rejected(str(self.home / "Sistema")))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "rutas de Linux")
     def test_en_linux_nada_del_sistema_pero_si_discos_montados(self):
